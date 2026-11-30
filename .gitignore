@@ -1,7 +1,9 @@
-## ── WinKit 项目专属与内部文档 (Project Specific & Docs) ──────
+## ── WinKit 项目专属与内部草稿 (Project Specific & Scratch) ──
 /开发文档/
 /Publish_Releases/
 /scripts/
+/.scratch/
+/prototypes/
 
 ## ── 本地数据、用户配置与日志 (Local Data, Settings & Logs) ─
 /Data/
@@ -16,51 +18,24 @@ AGENTS.md
 *.sqlite3
 *.log
 
-## ── 构建产物与编译输出 (Build Results & Artifacts) ─────────
-[Bb]in/
-[Oo]bj/
+## ── Rust / Cargo 构建产物与锁文件 (Rust Build Artifacts) ─────
+/target/
+**/target/
+Cargo.lock
+
+## ── 打包产物与发布输出 (Publish & Release Artifacts) ─────────
 /Publish/
 /Release/
 Publish/
 Release/
-[Aa]pp[Pp]ackages/
-BundleArtifacts/
-_ReSharper*/
-Generated Files/
-*_wpftmp.*
+*.zip
 
-## ── Visual Studio / MSBuild 临时文件与缓存 ────────────────
+## ── IDE 与编辑器配置 ─────────────────────────────────────────
+.vscode/
+.idea/
 .vs/
 *.user
 *.suo
-*.userosscache
-*.sln.docstates
-*.sln.DotSettings.user
-*.suo.template
-*.userprefs
-*.pidb
-*.booproj
-
-## ── 其他现代 IDE 与编辑器配置 (VS Code / JetBrains Rider) ──
-.vscode/
-.idea/
-*.DotSettings.user
-
-## ── NuGet 包与依赖缓存 (NuGet Packages & Cache) ────────────
-*.nupkg
-*.snupkg
-**/packages/
-project.lock.json
-project.assets.json
-*.nuget.props
-*.nuget.targets
-
-## ── 测试与分析产物 (Test Results & Coverage) ───────────────
-TestResults/
-[Tt]est[Rr]esult*/
-*.trx
-*.coverage
-*.coveragexml
 
 ## ── 操作系统临时文件与崩溃转储 (OS & Crash Dumps) ─────────
 Thumbs.db

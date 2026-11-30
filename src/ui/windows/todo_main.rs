@@ -1,0 +1,1862 @@
+//! 待办主窗口（常驻可隐，`280×364`，`Progman` 驻留、`Win+D` 四重免疫、置顶穿透强联动、拖拽排序避让）。
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::time::Instant;
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, GetWindowRect, IDC_ARROW, IDC_SIZENWSE, KillTimer,
+    LoadCursorW, PostMessageW, RegisterWindowMessageW, SC_MINIMIZE, SIZE_MINIMIZED, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor,
+    SetTimer, SetWindowPos, ShowWindow, WINDOWPOS, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
+    WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::domain::clipboard_policy::prune_expired_recycle_bin;
+use crate::domain::model::{AppSettings, RecycleBinItem, TodoItem, new_uuid_v4};
+use crate::domain::todo_policy::{
+    partition_completed_to_bottom, reindex_orders, restore_todo_item, toggle_todo_completed,
+    uncompleted_end_index,
+};
+use crate::domain::window_layout::{
+    LayerState, RectDip, compute_drag_scroll_step, compute_drag_target_index, default_todo_bounds,
+    is_window_bounds_visible,
+};
+use crate::platform::theme_sys::ThemePalette;
+use crate::platform::win_layer::{
+    bind_owner_to_progman, ensure_window_above_desktop, enum_monitor_work_areas_dip,
+    force_set_foreground_window, is_cursor_in_header_band, is_window_uncovered, now_epoch_secs,
+    now_iso8601_local, primary_dpi_scale, primary_work_area_dip, record_step,
+    sync_todo_layer_outside_borrow, virtual_screen_dip,
+};
+use crate::storage::jsonl::{DebouncedJsonLinesStorage, JsonLinesStorage};
+use crate::ui::backdrop::apply_window_backdrop;
+use crate::ui::gpu::SharedGpu;
+use crate::ui::surface::WindowSurface;
+use crate::ui::tokens::{
+    H_PAD, RADIUS_WINDOW, SpringTrack, draw_icon_close, draw_icon_passthrough, draw_icon_pin,
+    draw_icon_plus,
+};
+use crate::ui::widgets::{
+    RectF, draw_hairline_separator, draw_icon_btn_bg, draw_resize_grip, draw_row_highlight,
+    draw_text, draw_thin_scrollbar, draw_todo_bullet, draw_todo_bullet_hollow, draw_window_shell,
+};
+use crate::ui::windows::todo_edit::{
+    active_todo_edit_hwnd, close_todo_edit_dialog, is_todo_edit_open, open_todo_edit_dialog,
+    update_todo_edit_theme,
+};
+use crate::ui::windows::todo_history::{refresh_todo_history_if_open, show_todo_history_window};
+use crate::ui::windows::window_shell::{
+    ResizeSession, apply_wm_dpichanged, begin_caption_drag_and_clamp, notify_storage_fault,
+    paint_window, register_window_class, release_window_capture, set_window_capture,
+    sync_window_dpi_size, track_mouse_leave,
+};
+
+const TODO_CLASS: PCWSTR = w!("WinKit_TodoMainWindow_v3");
+const MIN_W: f32 = 200.0;
+const MIN_H: f32 = 200.0;
+const TITLE_H: f32 = 40.0;
+const BOTTOM_GRIP_H: f32 = 14.0;
+const TODO_DEBOUNCE_MS: u64 = 300;
+
+const TIMER_ANIM: usize = 101;
+const TIMER_PASSTHROUGH: usize = 102;
+const TIMER_ZORDER_DELAY: usize = 103;
+const TIMER_DRAG_SCROLL: usize = 104;
+
+const WM_APP_ENSURE_ZORDER: u32 = WM_APP + 11;
+
+// 全局零锁原子状态：保证 WndProc 默认分支 100% 零 RefCell 借用且根治 Win+D 复活隐藏幽灵窗
+static IS_EXPLICITLY_HIDING: AtomicBool = AtomicBool::new(false);
+static IS_VISIBLE_ATOM: AtomicBool = AtomicBool::new(false);
+static IS_PINNED_ATOM: AtomicBool = AtomicBool::new(false);
+static PREFERENCES_OPEN_ATOM: AtomicBool = AtomicBool::new(false);
+static WM_TASKBAR_CREATED_ATOM: AtomicU32 = AtomicU32::new(0);
+static TODO_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TodoTopBtn {
+    Add,
+    Pin,
+    PassThrough,
+    Close,
+}
+
+/// 供偏好设置打开期间暂停穿透自动切换。
+pub fn set_preferences_window_open(open: bool) {
+    PREFERENCES_OPEN_ATOM.store(open, Ordering::Relaxed);
+    if open {
+        close_todo_edit_dialog();
+    }
+}
+
+/// 获取待办主窗口句柄。
+pub fn todo_main_hwnd() -> HWND {
+    HWND(TODO_HWND_RAW.load(Ordering::Relaxed) as *mut c_void)
+}
+
+/// 待办模块与宿主应用的协调回调（静音保存窗口几何 / 触发托盘恢复等）。
+pub struct TodoHostCallbacks {
+    pub on_save_settings_silent: Rc<dyn Fn(AppSettings)>,
+    pub on_taskbar_recreated: Rc<dyn Fn()>,
+}
+
+struct DragOrderState {
+    from_idx: usize,
+    target_idx: usize,
+    start_mouse_y_dip: f32,
+    grab_offset_in_row: f32,
+    drag_active: bool,
+    drag_offset_y: f32,
+    item_h: f32,
+    last_mouse_y_dip: f32,
+}
+
+struct TodoMainState {
+    hwnd: HWND,
+    dpi: u32,
+    width_dip: f32,
+    height_dip: f32,
+    settings: AppSettings,
+    palette: ThemePalette,
+    layer: LayerState,
+    header_lifted: bool,
+    is_visible: bool,
+
+    gpu: Rc<SharedGpu>,
+    surface: Option<WindowSurface>,
+    todo_store: Rc<DebouncedJsonLinesStorage<TodoItem>>,
+    recycle_store: Rc<JsonLinesStorage<RecycleBinItem>>,
+    callbacks: TodoHostCallbacks,
+
+    items: Vec<TodoItem>,
+    cached_row_heights: Vec<f32>,
+    row_heights_dirty: bool,
+    scroll_offset: f32,
+    hovered_titlebar: bool,
+    hovered_row: Option<usize>,
+    hovered_bullet_btn: bool,
+    hovered_delete_btn: bool,
+    hovered_top_btn: Option<TodoTopBtn>,
+    highlight_y: SpringTrack,
+    highlight_h: SpringTrack,
+    last_anim_tick: Instant,
+    anim_running: bool,
+
+    drag: Option<DragOrderState>,
+    resize: ResizeSession,
+}
+
+thread_local! {
+    static TODO_STATE: RefCell<Option<TodoMainState>> = const { RefCell::new(None) };
+    static TODO_REG: RefCell<bool> = const { RefCell::new(false) };
+}
+
+/// 创建并初始化常驻待办主窗口（默认立即显示并挂载 `Progman`）。
+pub fn init_todo_main_window(
+    gpu: Rc<SharedGpu>,
+    settings: AppSettings,
+    palette: ThemePalette,
+    todo_store: Rc<DebouncedJsonLinesStorage<TodoItem>>,
+    recycle_store: Rc<JsonLinesStorage<RecycleBinItem>>,
+    callbacks: TodoHostCallbacks,
+) -> HWND {
+    ensure_class_registered();
+
+    let taskbar_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    WM_TASKBAR_CREATED_ATOM.store(taskbar_msg, Ordering::Relaxed);
+
+    let layer = LayerState::from_persisted(settings.todo_is_pinned, settings.todo_is_pass_through);
+    IS_PINNED_ATOM.store(layer.is_pinned(), Ordering::Relaxed);
+
+    let monitors = enum_monitor_work_areas_dip();
+    let vscreen = virtual_screen_dip(&monitors);
+    let primary = primary_work_area_dip();
+    let saved_bounds = match (
+        settings.todo_window_left,
+        settings.todo_window_top,
+        settings.todo_window_width,
+        settings.todo_window_height,
+    ) {
+        (Some(l), Some(t), Some(w), Some(h)) => {
+            let b = RectDip::new(l, t, w.max(f64::from(MIN_W)), h.max(f64::from(MIN_H)));
+            if is_window_bounds_visible(b, vscreen, &monitors) {
+                b
+            } else {
+                default_todo_bounds(primary)
+            }
+        }
+        _ => default_todo_bounds(primary),
+    };
+
+    // 虚拟桌面原点坐标统一按主屏 DPI 缩放比还原，消除异构多屏重启漂移
+    let p_scale = primary_dpi_scale();
+    let init_dpi = (p_scale * 96.0).round().max(96.0) as u32;
+    let x_px = (saved_bounds.left * p_scale).round() as i32;
+    let y_px = (saved_bounds.top * p_scale).round() as i32;
+    let w_px = (saved_bounds.width * p_scale).round() as i32;
+    let h_px = (saved_bounds.height * p_scale).round() as i32;
+
+    let hwnd = unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+            TODO_CLASS,
+            w!("WinKit 待办"),
+            WS_POPUP,
+            x_px,
+            y_px,
+            w_px,
+            h_px,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .expect("创建 TodoMainWindow 失败")
+    };
+
+    let w_dip = saved_bounds.width as f32;
+    let h_dip = saved_bounds.height as f32;
+    let actual_dpi = sync_window_dpi_size(hwnd, w_dip, h_dip, init_dpi);
+    let scale = actual_dpi as f32 / 96.0;
+    let phys_w = (w_dip * scale).round().max(1.0) as u32;
+    let phys_h = (h_dip * scale).round().max(1.0) as u32;
+
+    let mut items = todo_store.load().items;
+    if todo_store.has_read_fault() {
+        notify_storage_fault("todos.jsonl");
+    }
+    items.sort_by_key(|i| i.order);
+    partition_completed_to_bottom(&mut items);
+
+    let mut surface = WindowSurface::new(&gpu, hwnd).ok();
+    if let Some(surf) = surface.as_mut() {
+        let _ = surf.ensure_sized(&gpu, phys_w, phys_h, actual_dpi, RADIUS_WINDOW);
+    }
+
+    TODO_HWND_RAW.store(hwnd.0 as isize, Ordering::Relaxed);
+    IS_VISIBLE_ATOM.store(true, Ordering::Release);
+    TODO_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(TodoMainState {
+            hwnd,
+            dpi: actual_dpi,
+            width_dip: w_dip,
+            height_dip: h_dip,
+            settings,
+            palette,
+            layer,
+            header_lifted: false,
+            is_visible: true,
+            gpu,
+            surface,
+            todo_store,
+            recycle_store,
+            callbacks,
+            items,
+            cached_row_heights: Vec::new(),
+            row_heights_dirty: true,
+            scroll_offset: 0.0,
+            hovered_titlebar: false,
+            hovered_row: None,
+            hovered_bullet_btn: false,
+            hovered_delete_btn: false,
+            hovered_top_btn: None,
+            highlight_y: SpringTrack::new(TITLE_H, 24.0),
+            highlight_h: SpringTrack::new(34.0, 24.0),
+            last_anim_tick: Instant::now(),
+            anim_running: false,
+            drag: None,
+            resize: ResizeSession::new(),
+        });
+    });
+
+    apply_window_backdrop(hwnd, palette.is_dark);
+    sync_todo_layer_outside_borrow(hwnd, layer, false, false, false);
+    if layer.is_pass_through() {
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_PASSTHROUGH, 40, None);
+        }
+    }
+    render_todo();
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = force_set_foreground_window(hwnd);
+    }
+    hwnd
+}
+
+/// 切换待办主窗口显隐（含物理遮挡探测，供全局快捷键与托盘双击共用）。
+pub fn toggle_todo_visibility() {
+    let snapshot = TODO_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|st| (st.hwnd, st.is_visible, st.layer)))
+    });
+    let Some((hwnd, is_visible, layer)) = snapshot else {
+        return;
+    };
+
+    let uncovered = is_window_uncovered(
+        hwnd,
+        is_visible,
+        layer.is_pass_through(),
+        active_todo_edit_hwnd(),
+    );
+    if uncovered {
+        hide_todo_main_outside_borrow();
+    } else {
+        show_todo_main_outside_borrow(true);
+    }
+}
+
+/// 隐藏待办主窗口并立即释放 DXGI 交换链与全部活动定时器。
+pub fn hide_todo_main_outside_borrow() {
+    close_todo_edit_dialog();
+    let info = TODO_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(st) = guard.as_mut()
+        {
+            st.is_visible = false;
+            st.drag = None;
+            st.resize.finish();
+            st.hovered_titlebar = false;
+            st.hovered_row = None;
+            st.hovered_bullet_btn = false;
+            st.hovered_delete_btn = false;
+            st.hovered_top_btn = None;
+            return Some(st.hwnd);
+        }
+        None
+    });
+    let Some(hwnd) = info else { return };
+
+    IS_VISIBLE_ATOM.store(false, Ordering::Release);
+    IS_EXPLICITLY_HIDING.store(true, Ordering::Release);
+    release_window_capture();
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_PASSTHROUGH);
+        let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+        let _ = KillTimer(Some(hwnd), TIMER_ZORDER_DELAY);
+        let _ = KillTimer(Some(hwnd), TIMER_DRAG_SCROLL);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    IS_EXPLICITLY_HIDING.store(false, Ordering::Release);
+
+    // 隐藏态立刻释放交换链，压低后台常驻内存
+    TODO_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(st) = guard.as_mut()
+        {
+            st.anim_running = false;
+            if let Some(surf) = st.surface.as_mut() {
+                surf.release_buffers(&st.gpu);
+            }
+        }
+    });
+}
+
+/// 显示并激活（可选）待办主窗口。
+pub fn show_todo_main_outside_borrow(activate: bool) {
+    let info = TODO_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        st.is_visible = true;
+        let scale = st.dpi as f32 / 96.0;
+        let pw = (st.width_dip * scale).round().max(1.0) as u32;
+        let ph = (st.height_dip * scale).round().max(1.0) as u32;
+        if let Some(surf) = st.surface.as_mut() {
+            let _ = surf.ensure_sized(&st.gpu, pw, ph, st.dpi, RADIUS_WINDOW);
+        }
+        Some((st.hwnd, st.layer, st.header_lifted, st.palette.is_dark))
+    });
+    let Some((hwnd, layer, header_lifted, is_dark)) = info else {
+        return;
+    };
+
+    IS_VISIBLE_ATOM.store(true, Ordering::Release);
+    apply_window_backdrop(hwnd, is_dark);
+    render_todo();
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    sync_todo_layer_outside_borrow(hwnd, layer, header_lifted, true, activate);
+    if layer.is_pass_through() {
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_PASSTHROUGH, 40, None);
+        }
+    }
+    if activate {
+        let _ = force_set_foreground_window(hwnd);
+    }
+}
+
+/// 仅刷新待办主窗及其附属窗主题色板与内容字号（用于实时预览与系统配色变更，不触动图层或穿透态）。
+pub fn update_todo_theme(palette: ThemePalette) {
+    let info = TODO_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(st) = guard.as_mut()
+        {
+            st.palette = palette;
+            st.row_heights_dirty = true;
+            clamp_scroll(st);
+            return Some((st.hwnd, st.is_visible));
+        }
+        None
+    });
+    if let Some((hwnd, is_visible)) = info {
+        apply_window_backdrop(hwnd, palette.is_dark);
+        if is_visible {
+            render_todo();
+        }
+    }
+    update_todo_edit_theme(palette);
+    refresh_todo_history_if_open(Some(palette));
+}
+
+/// 刷新主题色板与偏好设置（展开/折叠、字体大小、穿透置顶、保留天数等）。
+pub fn apply_todo_settings(settings: AppSettings, palette: ThemePalette) {
+    let info = TODO_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(st) = guard.as_mut()
+        {
+            let new_layer =
+                LayerState::from_persisted(settings.todo_is_pinned, settings.todo_is_pass_through);
+            let layer_changed = new_layer != st.layer;
+            let layout_changed = settings.todo_expanded_display != st.settings.todo_expanded_display
+                || settings.content_font_size != st.settings.content_font_size;
+            st.layer = new_layer;
+            if !new_layer.is_pass_through() {
+                st.header_lifted = false;
+            }
+            IS_PINNED_ATOM.store(new_layer.is_pinned(), Ordering::Relaxed);
+            st.settings = settings;
+            st.settings.todo_is_pinned = new_layer.is_pinned();
+            st.settings.todo_is_pass_through = new_layer.is_pass_through();
+            st.palette = palette;
+            if layout_changed {
+                st.row_heights_dirty = true;
+            }
+            clamp_scroll(st);
+            return Some((st.hwnd, st.is_visible, new_layer, st.header_lifted, layer_changed));
+        }
+        None
+    });
+    if let Some((hwnd, is_visible, layer, lifted, layer_changed)) = info {
+        apply_window_backdrop(hwnd, palette.is_dark);
+        if layer_changed {
+            sync_todo_layer_outside_borrow(hwnd, layer, lifted, false, false);
+            unsafe {
+                if layer.is_pass_through() && is_visible {
+                    let _ = SetTimer(Some(hwnd), TIMER_PASSTHROUGH, 40, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_PASSTHROUGH);
+                }
+            }
+        }
+        if is_visible {
+            render_todo();
+        }
+    }
+    update_todo_edit_theme(palette);
+    refresh_todo_history_if_open(Some(palette));
+}
+
+/// 重置待办窗口至默认 `280×364` 主屏右上角内缩 `20px` 并立即显示激活。
+pub fn reset_todo_to_default_bounds() {
+    let primary = primary_work_area_dip();
+    let def = default_todo_bounds(primary);
+    let p_scale = primary_dpi_scale();
+    let primary_dpi = (p_scale * 96.0).round().max(96.0) as u32;
+
+    let info = TODO_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        st.dpi = primary_dpi;
+        st.width_dip = def.width as f32;
+        st.height_dip = def.height as f32;
+        st.row_heights_dirty = true;
+        st.settings.todo_window_left = Some(def.left);
+        st.settings.todo_window_top = Some(def.top);
+        st.settings.todo_window_width = Some(def.width);
+        st.settings.todo_window_height = Some(def.height);
+        let x = (def.left * p_scale).round() as i32;
+        let y = (def.top * p_scale).round() as i32;
+        let w = (def.width * p_scale).round().max(1.0) as i32;
+        let h = (def.height * p_scale).round().max(1.0) as i32;
+        if let Some(surf) = st.surface.as_mut() {
+            let _ = surf.ensure_sized(&st.gpu, w as u32, h as u32, primary_dpi, RADIUS_WINDOW);
+        }
+        Some((
+            st.hwnd,
+            x,
+            y,
+            w,
+            h,
+            Rc::clone(&st.callbacks.on_save_settings_silent),
+            st.settings.clone(),
+        ))
+    });
+
+    if let Some((hwnd, x, y, w, h, save_cb, settings_snap)) = info {
+        save_cb(settings_snap);
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        show_todo_main_outside_borrow(true);
+    }
+}
+
+/// 打开待办历史（回收站）窗口，点击还原后回调插入未完成区末尾并立即 `Flush()`。
+pub fn open_todo_history() {
+    let init_data = TODO_STATE.with(|cell| {
+        cell.try_borrow().ok().and_then(|g| {
+            g.as_ref().map(|st| {
+                (
+                    Rc::clone(&st.gpu),
+                    st.palette,
+                    Rc::clone(&st.recycle_store),
+                    st.settings.recycle_bin_retention_days,
+                )
+            })
+        })
+    });
+    let Some((gpu, palette, recycle_store, retention_days)) = init_data else {
+        return;
+    };
+
+    let on_restore: Rc<dyn Fn(RecycleBinItem)> = Rc::new(|rec| {
+        restore_item_from_recycle_bin(rec);
+    });
+    show_todo_history_window(gpu, palette, recycle_store, retention_days, on_restore);
+}
+
+fn restore_item_from_recycle_bin(rec: RecycleBinItem) {
+    let post = TODO_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        let todo = TodoItem {
+            id: rec.id,
+            title: rec.title,
+            created_at: rec.created_at,
+            order: 0,
+            is_completed: false,
+        };
+        let insert_idx = restore_todo_item(&mut st.items, todo)?;
+        st.row_heights_dirty = true;
+        ensure_row_heights(st);
+        let vp = list_viewport(st.width_dip, st.height_dip);
+        let bottom_of_inserted: f32 = st.cached_row_heights.iter().take(insert_idx + 1).sum();
+        if bottom_of_inserted > st.scroll_offset + vp.h {
+            st.scroll_offset = (bottom_of_inserted - vp.h).max(0.0);
+        }
+        clamp_scroll(st);
+        Some((Rc::clone(&st.todo_store), st.items.clone(), st.is_visible))
+    });
+    if let Some((store, items_snap, should_render)) = post {
+        let _ = store.save_sync(&items_snap);
+        record_step("Todo", "已从回收站还原待办至未完成区末尾");
+        if should_render {
+            render_todo();
+        }
+    }
+}
+
+/// 退出前强制同步落盘挂起的防抖保存队列。
+pub fn flush_todo_storage() {
+    TODO_STATE.with(|cell| {
+        if let Ok(guard) = cell.try_borrow()
+            && let Some(st) = guard.as_ref()
+        {
+            let _ = st.todo_store.flush();
+        }
+    });
+}
+
+/// 左侧小点悬停/点击方框矩形（`22×22`，与右侧删除按钮同尺寸，中心对齐小点）。
+fn todo_bullet_btn_rect(ry: f32, rh: f32) -> RectF {
+    let cx = H_PAD + 3.0;
+    let cy = ry + rh * 0.5;
+    RectF::new((cx - 11.0).max(2.0), cy - 11.0, 22.0, 22.0)
+}
+
+fn persist_layer_and_bounds_silent() {
+    let snapshot = TODO_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(st.hwnd, &mut rc).is_ok() } {
+            // 虚拟桌面坐标统一使用主屏 DPI 缩放比保存，与启动恢复完全对称
+            let p_scale = primary_dpi_scale();
+            st.settings.todo_window_left = Some(f64::from(rc.left) / p_scale);
+            st.settings.todo_window_top = Some(f64::from(rc.top) / p_scale);
+            st.settings.todo_window_width = Some(f64::from(st.width_dip));
+            st.settings.todo_window_height = Some(f64::from(st.height_dip));
+        }
+        st.settings.todo_is_pinned = st.layer.is_pinned();
+        st.settings.todo_is_pass_through = st.layer.is_pass_through();
+        Some((Rc::clone(&st.callbacks.on_save_settings_silent), st.settings.clone()))
+    });
+    if let Some((cb, settings)) = snapshot {
+        cb(settings);
+    }
+}
+
+fn list_viewport(w_dip: f32, h_dip: f32) -> RectF {
+    RectF::new(
+        0.0,
+        TITLE_H,
+        w_dip,
+        (h_dip - TITLE_H - BOTTOM_GRIP_H).max(30.0),
+    )
+}
+
+fn top_button_rects(w_dip: f32) -> [RectF; 4] {
+    let btn_sz = 26.0;
+    let gap = 2.0;
+    let y = (TITLE_H - btn_sz) * 0.5;
+    let right_end = w_dip - H_PAD + 4.0;
+    [
+        RectF::new(right_end - btn_sz * 4.0 - gap * 3.0, y, btn_sz, btn_sz), // +
+        RectF::new(right_end - btn_sz * 3.0 - gap * 2.0, y, btn_sz, btn_sz), // Pin
+        RectF::new(right_end - btn_sz * 2.0 - gap, y, btn_sz, btn_sz),       // PassThrough
+        RectF::new(right_end - btn_sz, y, btn_sz, btn_sz),                   // Close
+    ]
+}
+
+fn ensure_row_heights(st: &mut TodoMainState) {
+    if !st.row_heights_dirty && st.cached_row_heights.len() == st.items.len() {
+        return;
+    }
+    let m = st.gpu.content_metrics();
+    let text_w = (st.width_dip - H_PAD * 2.0 - m.todo_text_offset_x).max(40.0);
+    let lh = m.todo_line_h;
+    let fmt = st.gpu.fmt_todo_wrap();
+    let max_h = if st.settings.todo_expanded_display {
+        (15.0 * lh).max(480.0)
+    } else {
+        3.0 * lh // 折叠态最多 3 行
+    };
+    st.cached_row_heights.clear();
+    st.cached_row_heights.reserve(st.items.len());
+    for it in &st.items {
+        let th = st
+            .gpu
+            .measure_text_height(&it.title, &fmt, text_w, max_h)
+            .clamp(lh, max_h);
+        st.cached_row_heights.push((th + m.todo_row_pad_y).ceil());
+    }
+    st.row_heights_dirty = false;
+}
+
+fn hit_test_todo_row(st: &mut TodoMainState, mx: f32, my: f32) -> (Option<usize>, bool, bool) {
+    let vp = list_viewport(st.width_dip, st.height_dip);
+    if !vp.contains(mx, my) {
+        return (None, false, false);
+    }
+    ensure_row_heights(st);
+    let mut y = vp.y - st.scroll_offset;
+    for (i, &rh) in st.cached_row_heights.iter().enumerate() {
+        if my >= y && my < y + rh {
+            let bullet_rc = todo_bullet_btn_rect(y, rh);
+            let del_rc = RectF::new(st.width_dip - H_PAD - 22.0, y + (rh - 22.0) * 0.5, 22.0, 22.0);
+            return (Some(i), bullet_rc.contains(mx, my), del_rc.contains(mx, my));
+        }
+        y += rh;
+    }
+    (None, false, false)
+}
+
+fn max_scroll_offset(st: &mut TodoMainState) -> f32 {
+    let vp = list_viewport(st.width_dip, st.height_dip);
+    ensure_row_heights(st);
+    let total: f32 = st.cached_row_heights.iter().sum();
+    (total - vp.h).max(0.0)
+}
+
+fn clamp_scroll(st: &mut TodoMainState) {
+    let max_s = max_scroll_offset(st);
+    st.scroll_offset = st.scroll_offset.clamp(0.0, max_s);
+}
+
+/// 标记悬停弹簧动画需要运行，返回 `true` 时由调用方在借用外启动 `TIMER_ANIM`。
+fn mark_anim_timer_needed(st: &mut TodoMainState) -> bool {
+    if !st.anim_running && (st.highlight_y.is_moving() || st.highlight_h.is_moving()) {
+        st.anim_running = true;
+        st.last_anim_tick = Instant::now();
+        true
+    } else {
+        false
+    }
+}
+
+/// 同步重算拖拽浮层位置与同分区目标插槽（同时供 `WM_MOUSEMOVE` 与 `TIMER_DRAG_SCROLL` 滚屏调用）。
+fn recompute_drag_target(st: &mut TodoMainState) {
+    let vp = list_viewport(st.width_dip, st.height_dip);
+    let max_s = max_scroll_offset(st);
+    let uncompleted_end = uncompleted_end_index(&st.items);
+    let total_len = st.items.len();
+    let mut centers = Vec::with_capacity(st.cached_row_heights.len());
+    let mut acc = -st.scroll_offset;
+    for &rh in &st.cached_row_heights {
+        centers.push(acc + rh * 0.5);
+        acc += rh;
+    }
+    let at_top = st.scroll_offset <= 0.5;
+    let at_bottom = st.scroll_offset >= max_s - 0.5;
+    if let Some(d) = st.drag.as_mut()
+        && d.drag_active
+    {
+        d.drag_offset_y =
+            (d.last_mouse_y_dip - vp.y - d.grab_offset_in_row).clamp(0.0, (vp.h - d.item_h).max(0.0));
+        let raw_target = compute_drag_target_index(
+            d.drag_offset_y,
+            d.item_h,
+            vp.h,
+            &centers,
+            d.from_idx,
+            at_top,
+            at_bottom,
+        );
+        let is_done = st
+            .items
+            .get(d.from_idx)
+            .map(|it| it.is_completed)
+            .unwrap_or(false);
+        d.target_idx = if is_done {
+            let lo = uncompleted_end.min(total_len.saturating_sub(1));
+            raw_target.clamp(lo, total_len.saturating_sub(1))
+        } else {
+            let hi = uncompleted_end.saturating_sub(1);
+            raw_target.clamp(0, hi)
+        };
+    }
+}
+
+fn render_todo() {
+    TODO_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if !st.is_visible {
+            return;
+        }
+        ensure_row_heights(st);
+        let content_h: f32 = st.cached_row_heights.iter().sum();
+        let vp = list_viewport(st.width_dip, st.height_dip);
+        let top_btns = top_button_rects(st.width_dip);
+
+        let Some(surf) = st.surface.as_mut() else {
+            return;
+        };
+        let gpu = &st.gpu;
+        let p = &st.palette;
+        let w = st.width_dip;
+        let h = st.height_dip;
+        let heights = &st.cached_row_heights;
+        let show_top_btns = if st.layer.is_pass_through() {
+            st.header_lifted
+        } else {
+            st.hovered_titlebar
+        };
+
+        let _ = surf.render(gpu, |ctx| {
+            draw_window_shell(ctx, w, h, p, st.layer.is_pinned());
+
+            // 顶栏标题
+            let fmt_title = gpu.fmt_content_title();
+            draw_text(
+                ctx,
+                "待办清单",
+                &fmt_title,
+                RectF::new(H_PAD, 0.0, (w - H_PAD * 2.0 - 108.0).max(60.0), TITLE_H),
+                p.text_primary,
+            );
+
+            // 顶栏 4 枚矢量图标按钮
+            if show_top_btns {
+                let kinds = [
+                    TodoTopBtn::Add,
+                    TodoTopBtn::Pin,
+                    TodoTopBtn::PassThrough,
+                    TodoTopBtn::Close,
+                ];
+                for (&kind, &rc) in kinds.iter().zip(top_btns.iter()) {
+                    let hov = st.hovered_top_btn == Some(kind);
+                    let is_close = kind == TodoTopBtn::Close;
+                    draw_icon_btn_bg(ctx, rc, hov, is_close, p);
+                    let icon_col = if is_close && hov {
+                        p.text_on_brand
+                    } else if (kind == TodoTopBtn::Pin && st.layer.is_pinned())
+                        || (kind == TodoTopBtn::PassThrough && st.layer.is_pass_through())
+                    {
+                        p.accent_text
+                    } else if hov {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    };
+                    match kind {
+                        TodoTopBtn::Add => {
+                            draw_icon_plus(ctx, &gpu.round_stroke, rc.cx(), rc.cy(), icon_col)
+                        }
+                        TodoTopBtn::Pin => draw_icon_pin(
+                            ctx,
+                            &gpu.round_stroke,
+                            rc.cx(),
+                            rc.cy(),
+                            st.layer.is_pinned(),
+                            icon_col,
+                        ),
+                        TodoTopBtn::PassThrough => draw_icon_passthrough(
+                            ctx,
+                            &gpu.round_stroke,
+                            rc.cx(),
+                            rc.cy(),
+                            st.layer.is_pass_through(),
+                            icon_col,
+                        ),
+                        TodoTopBtn::Close => {
+                            draw_icon_close(ctx, &gpu.round_stroke, rc.cx(), rc.cy(), 4.2, icon_col)
+                        }
+                    }
+                }
+            }
+
+            // 列表区域
+            unsafe {
+                ctx.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+
+            if st.items.is_empty() {
+                let fmt_empty = gpu.fmt_content_meta_center();
+                draw_text(
+                    ctx,
+                    "暂无待办",
+                    &fmt_empty,
+                    RectF::new(H_PAD, vp.y + vp.h * 0.38, w - H_PAD * 2.0, 24.0),
+                    p.text_tertiary,
+                );
+            } else {
+                // 单轨高亮背板（仅悬停有效行且非拖拽时显示）
+                if st.hovered_row.is_some() && st.drag.as_ref().is_none_or(|d| !d.drag_active) {
+                    let hl_rc = RectF::new(
+                        H_PAD - 6.0,
+                        st.highlight_y.current,
+                        (w - (H_PAD - 6.0) * 2.0).max(20.0),
+                        st.highlight_h.current,
+                    );
+                    draw_row_highlight(ctx, hl_rc, false, p);
+                }
+
+                let active_drag = st.drag.as_ref().filter(|d| d.drag_active);
+                let mut y = vp.y - st.scroll_offset;
+
+                for (i, item) in st.items.iter().enumerate() {
+                    let rh = heights[i];
+                    // 拖拽态中被拖项最后顶层绘制，其余项根据目标槽位执行视觉避让偏移
+                    if let Some(d) = active_drag
+                        && d.from_idx == i
+                    {
+                        y += rh;
+                        continue;
+                    }
+                    let shift_y = if let Some(d) = active_drag {
+                        if d.from_idx < d.target_idx && i > d.from_idx && i <= d.target_idx {
+                            -d.item_h
+                        } else if d.from_idx > d.target_idx && i >= d.target_idx && i < d.from_idx {
+                            d.item_h
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    let ry = y + shift_y;
+                    if ry + rh >= vp.y && ry <= vp.bottom() {
+                        draw_todo_row(
+                            ctx,
+                            gpu,
+                            p,
+                            w,
+                            ry,
+                            rh,
+                            &item.title,
+                            item.is_completed,
+                            st.hovered_row == Some(i) && active_drag.is_none(),
+                            st.hovered_bullet_btn,
+                            st.hovered_delete_btn,
+                            1.0,
+                        );
+                        if i + 1 < st.items.len() {
+                            draw_hairline_separator(ctx, ry + rh - 0.5, w, p);
+                        }
+                    }
+                    y += rh;
+                }
+
+                // 顶层绘制正在拖拽的半透明项
+                if let Some(d) = active_drag
+                    && let Some(item) = st.items.get(d.from_idx)
+                {
+                    let ry = (vp.y + d.drag_offset_y).clamp(vp.y, (vp.bottom() - d.item_h).max(vp.y));
+                    let hl_rc = RectF::new(H_PAD - 6.0, ry, (w - (H_PAD - 6.0) * 2.0).max(20.0), d.item_h);
+                    draw_row_highlight(ctx, hl_rc, true, p);
+                    draw_todo_row(
+                        ctx,
+                        gpu,
+                        p,
+                        w,
+                        ry,
+                        d.item_h,
+                        &item.title,
+                        item.is_completed,
+                        false,
+                        false,
+                        false,
+                        0.88,
+                    );
+                }
+            }
+
+            unsafe {
+                ctx.PopAxisAlignedClip();
+            }
+
+            draw_thin_scrollbar(
+                ctx,
+                RectF::new(w - 8.0, vp.y, 7.0, vp.h),
+                st.scroll_offset,
+                content_h,
+                0.75,
+                p,
+            );
+
+            // 置顶态隐藏且禁用右下角缩放手柄
+            if !st.layer.is_pinned() {
+                draw_resize_grip(ctx, gpu, w, h, p);
+            }
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_todo_row(
+    ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    gpu: &SharedGpu,
+    p: &ThemePalette,
+    w: f32,
+    ry: f32,
+    rh: f32,
+    title: &str,
+    is_completed: bool,
+    is_hovered: bool,
+    bullet_hovered: bool,
+    del_hovered: bool,
+    alpha_scale: f32,
+) {
+    let bullet_cx = H_PAD + 3.0;
+    let bullet_cy = ry + rh * 0.5;
+    // 鼠标移到左侧小点上时，显示与右侧删除按钮同尺寸的 22×22 悬停圆角方框底
+    if is_hovered && bullet_hovered {
+        let bullet_rc = todo_bullet_btn_rect(ry, rh);
+        draw_icon_btn_bg(ctx, bullet_rc, true, false, p);
+    }
+
+    let mut bullet_col = if is_completed {
+        p.text_tertiary
+    } else if is_hovered && bullet_hovered {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    if !is_hovered || !bullet_hovered {
+        bullet_col.a *= 0.78;
+    }
+    let m = gpu.content_metrics();
+    bullet_col.a *= alpha_scale;
+    if is_completed {
+        draw_todo_bullet_hollow(ctx, bullet_cx, bullet_cy, m.bullet_radius, bullet_col);
+    } else {
+        draw_todo_bullet(ctx, bullet_cx, bullet_cy, m.bullet_radius, bullet_col);
+    }
+
+    // 文字始终占满整行；已完成态文字淡灰无删除线，悬停删除按钮浮于右侧文字上方
+    let text_x = H_PAD + m.todo_text_offset_x;
+    let text_w = (w - H_PAD - text_x).max(20.0);
+    let mut fg = if is_completed {
+        p.text_tertiary
+    } else {
+        p.text_primary
+    };
+    fg.a *= alpha_scale;
+    let fmt_todo = gpu.fmt_todo_wrap();
+    let pad_top = m.todo_row_pad_y * 0.5;
+    draw_text(
+        ctx,
+        title,
+        &fmt_todo,
+        RectF::new(text_x, ry + pad_top, text_w, (rh - m.todo_row_pad_y).max(m.todo_line_h)),
+        fg,
+    );
+
+    if is_hovered {
+        let del_rc = RectF::new(w - H_PAD - 22.0, ry + (rh - 22.0) * 0.5, 22.0, 22.0);
+        draw_icon_btn_bg(ctx, del_rc, del_hovered, true, p);
+        draw_icon_close(
+            ctx,
+            &gpu.round_stroke,
+            del_rc.cx(),
+            del_rc.cy(),
+            3.6,
+            if del_hovered {
+                p.text_on_brand
+            } else {
+                p.text_secondary
+            },
+        );
+    }
+}
+
+fn toggle_todo_completed_at(index: usize) {
+    let changed = TODO_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(st) = guard.as_mut()
+            && toggle_todo_completed(&mut st.items, index).is_some()
+        {
+            st.row_heights_dirty = true;
+            st.todo_store.queue_save(st.items.clone(), TODO_DEBOUNCE_MS);
+            st.hovered_row = None;
+            st.hovered_bullet_btn = false;
+            st.hovered_delete_btn = false;
+            clamp_scroll(st);
+            return true;
+        }
+        false
+    });
+    if changed {
+        render_todo();
+    }
+}
+
+fn delete_todo_at(index: usize) {
+    let post = TODO_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        if index >= st.items.len() {
+            return None;
+        }
+        let removed = st.items.remove(index);
+        reindex_orders(&mut st.items);
+        st.row_heights_dirty = true;
+        st.hovered_row = None;
+        st.hovered_bullet_btn = false;
+        st.hovered_delete_btn = false;
+        clamp_scroll(st);
+        Some((
+            removed,
+            Rc::clone(&st.todo_store),
+            st.items.clone(),
+            Rc::clone(&st.recycle_store),
+            st.settings.recycle_bin_retention_days,
+        ))
+    });
+    if let Some((removed, todo_store, items_snap, recycle_store, retention_days)) = post {
+        // 借用外执行同步落盘与回收站写入，杜绝持 RefCell 借用期间触发阻塞 IO
+        let _ = todo_store.save_sync(&items_snap);
+        let mut rec_items = recycle_store.load().items;
+        if recycle_store.has_read_fault() {
+            notify_storage_fault("recycle_bin.jsonl");
+        }
+        prune_expired_recycle_bin(&mut rec_items, now_epoch_secs(), retention_days);
+        rec_items.insert(
+            0,
+            RecycleBinItem {
+                id: removed.id,
+                title: removed.title,
+                created_at: removed.created_at,
+                deleted_at: now_iso8601_local(),
+            },
+        );
+        let _ = recycle_store.save(&rec_items);
+        record_step("Todo", "已删除待办并移入回收站");
+        render_todo();
+        refresh_todo_history_if_open(None);
+    }
+}
+
+fn delete_todo_by_id(todo_id: &str) {
+    let idx = TODO_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|st| st.items.iter().position(|it| it.id == todo_id)))
+    });
+    if let Some(i) = idx {
+        delete_todo_at(i);
+    }
+}
+
+fn open_editor_for(todo_id: Option<String>) {
+    let init = TODO_STATE.with(|cell| {
+        cell.try_borrow().ok().and_then(|g| {
+            let st = g.as_ref()?;
+            let existing = todo_id
+                .as_deref()
+                .and_then(|id| st.items.iter().find(|it| it.id == id).map(|it| it.title.clone()));
+            if todo_id.is_some() && existing.is_none() {
+                return None;
+            }
+            Some((st.hwnd, st.layer.is_pinned(), Rc::clone(&st.gpu), st.palette, existing))
+        })
+    });
+    let Some((hwnd, pinned, gpu, palette, existing)) = init else {
+        return;
+    };
+
+    open_todo_edit_dialog(
+        hwnd,
+        pinned,
+        existing.as_deref(),
+        gpu,
+        palette,
+        move |res| {
+            let Some(text) = res else {
+                return;
+            };
+            match todo_id {
+                None => {
+                    // 新建空白忽略
+                    if text.is_empty() {
+                        return;
+                    }
+                    TODO_STATE.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut()
+                            && let Some(st) = guard.as_mut()
+                        {
+                            let insert_idx = uncompleted_end_index(&st.items);
+                            st.items.insert(
+                                insert_idx,
+                                TodoItem {
+                                    id: new_uuid_v4(),
+                                    title: text,
+                                    created_at: now_iso8601_local(),
+                                    order: insert_idx as i32,
+                                    is_completed: false,
+                                },
+                            );
+                            reindex_orders(&mut st.items);
+                            st.row_heights_dirty = true;
+                            st.todo_store.queue_save(st.items.clone(), TODO_DEBOUNCE_MS);
+                            ensure_row_heights(st);
+                            let vp = list_viewport(st.width_dip, st.height_dip);
+                            let bottom_of_new: f32 =
+                                st.cached_row_heights.iter().take(insert_idx + 1).sum();
+                            if bottom_of_new > st.scroll_offset + vp.h {
+                                st.scroll_offset = (bottom_of_new - vp.h).max(0.0);
+                            }
+                            clamp_scroll(st);
+                        }
+                    });
+                    render_todo();
+                }
+                Some(id) => {
+                    // 编辑空白视作删除（按 ID 定位防非模态期间索引漂移错删）
+                    if text.is_empty() {
+                        delete_todo_by_id(&id);
+                        return;
+                    }
+                    let updated = TODO_STATE.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut()
+                            && let Some(st) = guard.as_mut()
+                            && let Some(item) = st.items.iter_mut().find(|it| it.id == id)
+                        {
+                            item.title = text;
+                            st.row_heights_dirty = true;
+                            st.todo_store.queue_save(st.items.clone(), TODO_DEBOUNCE_MS);
+                            clamp_scroll(st);
+                            return true;
+                        }
+                        false
+                    });
+                    if updated {
+                        render_todo();
+                    }
+                }
+            }
+        },
+    );
+}
+
+fn ensure_class_registered() {
+    TODO_REG.with(|flag| {
+        if *flag.borrow() {
+            return;
+        }
+        register_window_class(TODO_CLASS, Some(todo_wnd_proc), true);
+        *flag.borrow_mut() = true;
+    });
+}
+
+unsafe extern "system" fn todo_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // 1. TaskbarCreated 广播（零 RefCell 提前拦截）
+    let taskbar_msg = WM_TASKBAR_CREATED_ATOM.load(Ordering::Relaxed);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        if !IS_PINNED_ATOM.load(Ordering::Relaxed) {
+            bind_owner_to_progman(hwnd);
+        }
+        let cb = TODO_STATE.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| Rc::clone(&s.callbacks.on_taskbar_recreated)))
+        });
+        if let Some(cb) = cb {
+            cb();
+        }
+        return LRESULT(0);
+    }
+
+    match msg {
+        // 2. Win+D 四重免疫防隐藏/最小化拦截（100% 零 RefCell 借用 + IS_VISIBLE_ATOM 防复活隐藏窗）
+        WM_SYSCOMMAND => {
+            if (wparam.0 & 0xFFF0) == SC_MINIMIZE as usize {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SIZE => {
+            if wparam.0 == SIZE_MINIMIZED as usize
+                && IS_VISIBLE_ATOM.load(Ordering::Acquire)
+                && !IS_EXPLICITLY_HIDING.load(Ordering::Acquire)
+            {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = PostMessageW(Some(hwnd), WM_APP_ENSURE_ZORDER, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+            LRESULT(0)
+        }
+        WM_SHOWWINDOW => {
+            if wparam.0 == 0
+                && IS_VISIBLE_ATOM.load(Ordering::Acquire)
+                && !IS_EXPLICITLY_HIDING.load(Ordering::Acquire)
+            {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_ENSURE_ZORDER, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_WINDOWPOSCHANGING => {
+            if lparam.0 != 0
+                && IS_VISIBLE_ATOM.load(Ordering::Acquire)
+                && !IS_EXPLICITLY_HIDING.load(Ordering::Acquire)
+            {
+                let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
+                if (wp.flags.0 & SWP_HIDEWINDOW.0) != 0 {
+                    wp.flags.0 &= !SWP_HIDEWINDOW.0;
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_APP_ENSURE_ZORDER, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_ENSURE_ZORDER => {
+            if !IS_VISIBLE_ATOM.load(Ordering::Acquire) {
+                return LRESULT(0);
+            }
+            let pinned = IS_PINNED_ATOM.load(Ordering::Relaxed);
+            ensure_window_above_desktop(hwnd, pinned);
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_ZORDER_DELAY, 50, None);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => paint_window(hwnd, render_todo),
+        WM_TIMER => {
+            let tid = wparam.0;
+            if tid == TIMER_ZORDER_DELAY {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_ZORDER_DELAY);
+                }
+                if IS_VISIBLE_ATOM.load(Ordering::Acquire) {
+                    ensure_window_above_desktop(hwnd, IS_PINNED_ATOM.load(Ordering::Relaxed));
+                }
+                return LRESULT(0);
+            }
+            if tid == TIMER_PASSTHROUGH {
+                if PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed) || is_todo_edit_open() {
+                    return LRESULT(0);
+                }
+                let change = TODO_STATE.with(|cell| {
+                    let Ok(mut guard) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    let st = guard.as_mut()?;
+                    if !st.layer.is_pass_through() || !st.is_visible {
+                        return None;
+                    }
+                    let in_band = is_cursor_in_header_band(hwnd, TITLE_H, st.dpi as f32 / 96.0);
+                    if st.header_lifted != in_band {
+                        st.header_lifted = in_band;
+                        return Some((st.layer, in_band));
+                    }
+                    None
+                });
+                if let Some((layer, lifted)) = change {
+                    sync_todo_layer_outside_borrow(hwnd, layer, lifted, false, false);
+                    render_todo();
+                }
+                return LRESULT(0);
+            }
+            if tid == TIMER_ANIM {
+                let keep_going = TODO_STATE.with(|cell| {
+                    let Ok(mut guard) = cell.try_borrow_mut() else {
+                        return false;
+                    };
+                    let Some(st) = guard.as_mut() else {
+                        return false;
+                    };
+                    let dt = st.last_anim_tick.elapsed().as_secs_f32();
+                    st.last_anim_tick = Instant::now();
+                    let m1 = st.highlight_y.step(dt);
+                    let m2 = st.highlight_h.step(dt);
+                    let moving = m1 || m2;
+                    if !moving {
+                        st.anim_running = false;
+                    }
+                    moving
+                });
+                if !keep_going {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                    }
+                }
+                render_todo();
+                return LRESULT(0);
+            }
+            if tid == TIMER_DRAG_SCROLL {
+                let changed = TODO_STATE.with(|cell| {
+                    let Ok(mut guard) = cell.try_borrow_mut() else {
+                        return false;
+                    };
+                    let Some(st) = guard.as_mut() else {
+                        return false;
+                    };
+                    let Some(last_y) = st
+                        .drag
+                        .as_ref()
+                        .filter(|d| d.drag_active)
+                        .map(|d| d.last_mouse_y_dip)
+                    else {
+                        return false;
+                    };
+                    let vp = list_viewport(st.width_dip, st.height_dip);
+                    let step = compute_drag_scroll_step(last_y - vp.y, vp.h);
+                    if step.abs() > 0.1 {
+                        let before = st.scroll_offset;
+                        st.scroll_offset += step;
+                        clamp_scroll(st);
+                        if (st.scroll_offset - before).abs() > 0.01 {
+                            // 滚屏后立即同步重算目标插槽，保持避让位置紧贴指针
+                            recompute_drag_target(st);
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if changed {
+                    render_todo();
+                }
+                return LRESULT(0);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
+            TODO_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(st) = guard.as_mut()
+                {
+                    st.scroll_offset -= delta * 0.35;
+                    clamp_scroll(st);
+                }
+            });
+            render_todo();
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            track_mouse_leave(hwnd);
+
+            let mut resize_plan: Option<(i32, i32)> = None;
+            let mut cursor_resize = false;
+            let mut need_draw = false;
+            let mut start_drag_timer = false;
+            let mut start_anim_timer = false;
+
+            TODO_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return;
+                };
+                let Some(st) = guard.as_mut() else {
+                    return;
+                };
+                let scale = st.dpi as f32 / 96.0;
+
+                if let Some((nw, nh, pw, ph)) = st.resize.compute_clamped(hwnd, st.dpi, MIN_W, MIN_H)
+                {
+                    if (st.width_dip - nw).abs() > 0.25 {
+                        st.row_heights_dirty = true;
+                    }
+                    st.width_dip = nw;
+                    st.height_dip = nh;
+                    clamp_scroll(st);
+                    if let Some(surf) = st.surface.as_mut() {
+                        let _ = surf.ensure_sized(&st.gpu, pw as u32, ph as u32, st.dpi, RADIUS_WINDOW);
+                    }
+                    resize_plan = Some((pw, ph));
+                    cursor_resize = true;
+                    need_draw = true;
+                    return;
+                }
+
+                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+
+                // 拖拽排序状态更新（仅允许在同分区内部排序，按起拖真实偏移跟随）
+                if st.drag.is_some() {
+                    if let Some(d) = st.drag.as_mut() {
+                        d.last_mouse_y_dip = my;
+                        if !d.drag_active && (my - d.start_mouse_y_dip).abs() > 4.0 {
+                            d.drag_active = true;
+                            start_drag_timer = true;
+                        }
+                    }
+                    if st.drag.as_ref().is_some_and(|d| d.drag_active) {
+                        recompute_drag_target(st);
+                        need_draw = true;
+                    }
+                    return;
+                }
+
+                let grip = RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0);
+                cursor_resize = !st.layer.is_pinned() && grip.contains(mx, my);
+
+                let new_titlebar =
+                    (0.0..=st.width_dip).contains(&mx) && (0.0..=TITLE_H).contains(&my);
+                let top_btns = top_button_rects(st.width_dip);
+                let top_kinds = [
+                    TodoTopBtn::Add,
+                    TodoTopBtn::Pin,
+                    TodoTopBtn::PassThrough,
+                    TodoTopBtn::Close,
+                ];
+                let mut new_top = None;
+                if new_titlebar {
+                    for (&kind, rc) in top_kinds.iter().zip(top_btns.iter()) {
+                        if rc.contains(mx, my) {
+                            new_top = Some(kind);
+                            break;
+                        }
+                    }
+                }
+
+                let (new_row, new_bullet_btn, new_del_btn) = hit_test_todo_row(st, mx, my);
+                if let Some(row_idx) = new_row {
+                    let vp = list_viewport(st.width_dip, st.height_dip);
+                    let mut y = vp.y - st.scroll_offset;
+                    for &h_prev in st.cached_row_heights.iter().take(row_idx) {
+                        y += h_prev;
+                    }
+                    let rh = st.cached_row_heights[row_idx];
+                    if st.hovered_row.is_none() {
+                        st.highlight_y.snap(y);
+                        st.highlight_h.snap(rh);
+                    } else {
+                        st.highlight_y.set_target(y);
+                        st.highlight_h.set_target(rh);
+                        if mark_anim_timer_needed(st) {
+                            start_anim_timer = true;
+                        }
+                    }
+                }
+
+                if new_titlebar != st.hovered_titlebar
+                    || new_top != st.hovered_top_btn
+                    || new_row != st.hovered_row
+                    || new_bullet_btn != st.hovered_bullet_btn
+                    || new_del_btn != st.hovered_delete_btn
+                {
+                    st.hovered_titlebar = new_titlebar;
+                    st.hovered_top_btn = new_top;
+                    st.hovered_row = new_row;
+                    st.hovered_bullet_btn = new_bullet_btn;
+                    st.hovered_delete_btn = new_del_btn;
+                    need_draw = true;
+                }
+            });
+
+            if start_anim_timer {
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_ANIM, 8, None);
+                }
+            }
+            if start_drag_timer {
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_DRAG_SCROLL, 20, None);
+                }
+            }
+            if let Some((pw, ph)) = resize_plan {
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        pw,
+                        ph,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            unsafe {
+                let cur = LoadCursorW(None, if cursor_resize { IDC_SIZENWSE } else { IDC_ARROW })
+                    .unwrap_or_default();
+                SetCursor(Some(cur));
+            }
+            if need_draw {
+                render_todo();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            TODO_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(st) = guard.as_mut()
+                {
+                    st.hovered_titlebar = false;
+                    st.hovered_row = None;
+                    st.hovered_bullet_btn = false;
+                    st.hovered_delete_btn = false;
+                    st.hovered_top_btn = None;
+                }
+            });
+            render_todo();
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            enum Action {
+                None,
+                NewTodo,
+                TogglePin(LayerState),
+                TogglePass(LayerState, bool),
+                Hide,
+                ToggleComplete(usize),
+                Delete(usize),
+                DragWindow,
+                StartResize,
+                StartItemDrag,
+            }
+            let action = TODO_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return Action::None;
+                };
+                let Some(st) = guard.as_mut() else {
+                    return Action::None;
+                };
+                let scale = st.dpi as f32 / 96.0;
+                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+
+                let top_btns = top_button_rects(st.width_dip);
+                let top_kinds = [
+                    TodoTopBtn::Add,
+                    TodoTopBtn::Pin,
+                    TodoTopBtn::PassThrough,
+                    TodoTopBtn::Close,
+                ];
+                for (&kind, rc) in top_kinds.iter().zip(top_btns.iter()) {
+                    if rc.contains(mx, my) {
+                        return match kind {
+                            TodoTopBtn::Add => {
+                                // 偏好设置打开期间禁止唤出新建待办窗（与双击空白区一致）
+                                if PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed) {
+                                    Action::None
+                                } else {
+                                    Action::NewTodo
+                                }
+                            }
+                            TodoTopBtn::Pin => {
+                                st.layer.toggle_pinned();
+                                if !st.layer.is_pass_through() {
+                                    st.header_lifted = false;
+                                }
+                                IS_PINNED_ATOM.store(st.layer.is_pinned(), Ordering::Relaxed);
+                                Action::TogglePin(st.layer)
+                            }
+                            TodoTopBtn::PassThrough => {
+                                st.layer.toggle_pass_through();
+                                st.header_lifted = st.layer.is_pass_through();
+                                IS_PINNED_ATOM.store(st.layer.is_pinned(), Ordering::Relaxed);
+                                Action::TogglePass(st.layer, st.header_lifted)
+                            }
+                            TodoTopBtn::Close => Action::Hide,
+                        };
+                    }
+                }
+
+                let grip = RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0);
+                if !st.layer.is_pinned() && grip.contains(mx, my) {
+                    st.resize.begin(st.width_dip, st.height_dip);
+                    return Action::StartResize;
+                }
+
+                let (hit_row, hit_bullet, hit_del) = hit_test_todo_row(st, mx, my);
+                if let Some(row) = hit_row {
+                    if hit_bullet {
+                        return Action::ToggleComplete(row);
+                    }
+                    if hit_del {
+                        return Action::Delete(row);
+                    }
+                    if let Some(&ih) = st.cached_row_heights.get(row) {
+                        let vp = list_viewport(st.width_dip, st.height_dip);
+                        let row_top = vp.y - st.scroll_offset
+                            + st.cached_row_heights.iter().take(row).sum::<f32>();
+                        let grab_offset = (my - row_top).clamp(0.0, ih);
+                        st.drag = Some(DragOrderState {
+                            from_idx: row,
+                            target_idx: row,
+                            start_mouse_y_dip: my,
+                            grab_offset_in_row: grab_offset,
+                            drag_active: false,
+                            drag_offset_y: (row_top - vp.y).max(0.0),
+                            item_h: ih,
+                            last_mouse_y_dip: my,
+                        });
+                        return Action::StartItemDrag;
+                    }
+                }
+
+                if my <= TITLE_H {
+                    return Action::DragWindow;
+                }
+                Action::None
+            });
+
+            match action {
+                Action::NewTodo => open_editor_for(None),
+                Action::TogglePin(layer) => {
+                    sync_todo_layer_outside_borrow(hwnd, layer, false, false, false);
+                    if !layer.is_pass_through() {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_PASSTHROUGH);
+                        }
+                    }
+                    persist_layer_and_bounds_silent();
+                    render_todo();
+                }
+                Action::TogglePass(layer, lifted) => {
+                    sync_todo_layer_outside_borrow(hwnd, layer, lifted, false, false);
+                    unsafe {
+                        if layer.is_pass_through() {
+                            let _ = SetTimer(Some(hwnd), TIMER_PASSTHROUGH, 40, None);
+                        } else {
+                            let _ = KillTimer(Some(hwnd), TIMER_PASSTHROUGH);
+                        }
+                    }
+                    persist_layer_and_bounds_silent();
+                    render_todo();
+                }
+                Action::Hide => hide_todo_main_outside_borrow(),
+                Action::ToggleComplete(idx) => toggle_todo_completed_at(idx),
+                Action::Delete(idx) => delete_todo_at(idx),
+                Action::StartResize | Action::StartItemDrag => set_window_capture(hwnd),
+                Action::DragWindow => {
+                    begin_caption_drag_and_clamp(hwnd);
+                    persist_layer_and_bounds_silent();
+                }
+                Action::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            if PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed) {
+                return LRESULT(0);
+            }
+            enum DblAct {
+                None,
+                Edit(String),
+                Create,
+            }
+            let act = TODO_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return DblAct::None;
+                };
+                let Some(st) = guard.as_mut() else {
+                    return DblAct::None;
+                };
+                // 清理前一次单击可能挂起的未激活拖拽态
+                st.drag = None;
+                let scale = st.dpi as f32 / 96.0;
+                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+
+                let vp = list_viewport(st.width_dip, st.height_dip);
+                if !vp.contains(mx, my) {
+                    return DblAct::None;
+                }
+                let (hit_row, hit_bullet, hit_del) = hit_test_todo_row(st, mx, my);
+                if hit_bullet || hit_del {
+                    return DblAct::None;
+                }
+                match hit_row.and_then(|idx| st.items.get(idx).map(|it| it.id.clone())) {
+                    Some(id) => DblAct::Edit(id),
+                    None => DblAct::Create,
+                }
+            });
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_DRAG_SCROLL);
+            }
+            release_window_capture();
+            match act {
+                DblAct::Edit(id) => open_editor_for(Some(id)),
+                DblAct::Create => open_editor_for(None),
+                DblAct::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (was_resizing, had_active_drag) = TODO_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return (false, false);
+                };
+                let Some(st) = guard.as_mut() else {
+                    return (false, false);
+                };
+                let was_r = st.resize.finish();
+                let mut active_drag = false;
+                if let Some(d) = st.drag.take()
+                    && d.drag_active
+                {
+                    active_drag = true;
+                    if d.from_idx != d.target_idx
+                        && d.from_idx < st.items.len()
+                        && d.target_idx < st.items.len()
+                    {
+                        let item = st.items.remove(d.from_idx);
+                        st.items.insert(d.target_idx, item);
+                        reindex_orders(&mut st.items);
+                        st.row_heights_dirty = true;
+                        st.todo_store.queue_save(st.items.clone(), TODO_DEBOUNCE_MS);
+                    }
+                }
+                (was_r, active_drag)
+            });
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_DRAG_SCROLL);
+            }
+            release_window_capture();
+            if was_resizing {
+                persist_layer_and_bounds_silent();
+            }
+            // 哪怕拖回原位松手也必须重绘以擦除半透明浮动拖拽层
+            if had_active_drag || was_resizing {
+                render_todo();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let need_redraw = TODO_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(st) = guard.as_mut() else {
+                    return false;
+                };
+                let was_r = st.resize.finish();
+                let was_d = st.drag.take().is_some_and(|d| d.drag_active);
+                was_r || was_d
+            });
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_DRAG_SCROLL);
+            }
+            if need_redraw {
+                render_todo();
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let cur_size = TODO_STATE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| (st.width_dip, st.height_dip)))
+            });
+            if let Some((w_dip, h_dip)) = cur_size
+                && let Some((new_dpi, _, _)) =
+                    apply_wm_dpichanged(hwnd, wparam, lparam, Some((w_dip, h_dip)))
+            {
+                let s = new_dpi as f32 / 96.0;
+                let pw = (w_dip * s).round().max(1.0) as u32;
+                let ph = (h_dip * s).round().max(1.0) as u32;
+                TODO_STATE.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.dpi = new_dpi;
+                        if let Some(surf) = st.surface.as_mut() {
+                            let _ = surf.ensure_sized(&st.gpu, pw, ph, new_dpi, RADIUS_WINDOW);
+                        }
+                    }
+                });
+                render_todo();
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            TODO_HWND_RAW.store(0, Ordering::Relaxed);
+            IS_VISIBLE_ATOM.store(false, Ordering::Release);
+            TODO_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(mut st) = guard.take()
+                {
+                    let _ = st.todo_store.flush();
+                    if let Some(mut surf) = st.surface.take() {
+                        surf.release_buffers(&st.gpu);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
