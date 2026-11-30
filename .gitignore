@@ -1,9 +1,9 @@
 ## ── WinKit 项目专属与内部草稿 (Project Specific & Scratch) ──
+/.agents/
+/.scratch/
 /开发文档/
 /Publish_Releases/
 /scripts/
-/.scratch/
-/prototypes/
 
 ## ── 本地数据、用户配置与日志 (Local Data, Settings & Logs) ─
 /Data/
