@@ -39,7 +39,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::domain::clipboard_policy::{
     add_clipboard_item, clear_unpinned_items, enforce_max_text_capacity, filter_clipboard_items,
-    plan_image_cleanup_ids, sort_on_load, toggle_pin_item,
+    plan_image_cleanup_ids, promote_unpinned_text_to_top, sort_on_load, toggle_pin_item,
 };
 use crate::domain::model::{AppSettings, ClipboardItem};
 use crate::domain::text_limit::limit_search_text;
@@ -786,29 +786,58 @@ fn trigger_background_image_cleanup() {
 }
 
 fn paste_visible_item(visible_idx: usize, from_mouse_click: bool) {
+    let Some(flow_guard) = try_acquire_paste_flow() else {
+        return;
+    };
+
     let plan = CLIP_STATE.with(|cell| {
-        let Ok(guard) = cell.try_borrow() else {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
             return None;
         };
-        let st = guard.as_ref()?;
-        let filtered = filter_clipboard_items(&st.items, &st.search_keyword);
-        let (_, item) = filtered.get(visible_idx)?;
+        let st = guard.as_mut()?;
+        let item = {
+            let filtered = filter_clipboard_items(&st.items, &st.search_keyword);
+            let (_, item) = filtered.get(visible_idx)?;
+            (*item).clone()
+        };
+
+        let mut need_redraw = false;
+        if st.settings.paste_move_to_top_on_use
+            && promote_unpinned_text_to_top(&mut st.items, &item.id, &now_iso8601_local())
+        {
+            st.storage.queue_save(st.items.clone(), CLIP_DEBOUNCE_MS);
+            if st.is_pinned_window {
+                // 固定展开态保持当前滚动视角不动，方便连续点选相邻条目
+                clamp_scroll(st);
+                if from_mouse_click {
+                    sync_hover_from_cursor(st);
+                }
+                need_redraw = true;
+            } else {
+                // 非固定普通模式归零滚动偏移，确保下次唤出立即可见刚上浮条目
+                st.scroll_offset = 0.0;
+            }
+        }
+
         Some((
-            (*item).clone(),
+            item,
             st.hwnd.0 as isize,
             st.is_pinned_window,
             st.no_activate_mode,
             st.last_target_hwnd,
             Arc::clone(&st.paste_guard),
+            need_redraw,
         ))
     });
-    let Some((item, clip_hwnd_raw, is_pinned_win, no_activate, target_hwnd, guard)) = plan else {
+    let Some((item, clip_hwnd_raw, is_pinned_win, no_activate, target_hwnd, guard, need_redraw)) =
+        plan
+    else {
         return;
     };
 
-    let Some(flow_guard) = try_acquire_paste_flow() else {
-        return;
-    };
+    if need_redraw {
+        render_clipboard();
+    }
 
     let defer_hide_to_bg = !is_pinned_win && from_mouse_click && no_activate;
     if !is_pinned_win && !defer_hide_to_bg {

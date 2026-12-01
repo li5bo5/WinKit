@@ -72,12 +72,13 @@ fn full_v2_11_4_data_directory_roundtrip_and_bidirectional_compat() {
     let raw_settings_out = fs::read_to_string(paths.settings()).unwrap();
     let v: serde_json::Value = serde_json::from_str(raw_settings_out.trim()).unwrap();
     let obj = v.as_object().unwrap();
-    assert_eq!(obj.len(), 22);
+    assert_eq!(obj.len(), 23);
     assert!(obj.contains_key("ClipboardImageMaxStorageMB"));
     assert!(obj.contains_key("HotkeyTodoTopToggle"));
     assert_eq!(obj["QuickPhraseTriggerKey"], "V");
     assert_eq!(obj["WindowOpacity"], 80);
     assert_eq!(obj["ContentFontSize"], 13);
+    assert_eq!(obj["PasteMoveToTopOnUse"], true);
     let reparsed_settings: AppSettings = serde_json::from_str(raw_settings_out.trim()).unwrap();
     assert_eq!(reparsed_settings, settings);
 

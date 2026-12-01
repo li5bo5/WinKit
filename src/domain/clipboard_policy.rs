@@ -292,6 +292,31 @@ fn compute_unpin_insert_index(
     items.len()
 }
 
+/// 将指定非置顶文本条目上浮至普通区最顶（手动置顶区下方第 1 位）并刷新 `created_at`。
+///
+/// - 图片条目、已手动置顶条目或不存在的 ID 均不修改并返回 `false`；
+/// - 若目标已在普通区第 1 位，仍刷新 `created_at` 并返回 `true`，确保重启加载与取消置顶归位排序一致。
+pub fn promote_unpinned_text_to_top(
+    items: &mut Vec<ClipboardItem>,
+    id: &str,
+    now_iso: &str,
+) -> bool {
+    let Some(pos) = items.iter().position(|i| i.id == id) else {
+        return false;
+    };
+    if !items[pos].is_text() || items[pos].is_pinned {
+        return false;
+    }
+
+    let pinned_count = items.iter().filter(|i| i.is_pinned).count();
+    items[pos].created_at = now_iso.to_string();
+    if pos != pinned_count {
+        let item = items.remove(pos);
+        items.insert(pinned_count, item);
+    }
+    true
+}
+
 /// 按关键词过滤剪贴板列表：关键词非空时隐藏全部图片，仅对文本执行大小写不敏感子串匹配。
 pub fn filter_clipboard_items<'a>(
     items: &'a [ClipboardItem],
@@ -669,5 +694,82 @@ mod tests {
         sort_pinned_first(&mut items);
         toggle_pin_item(&mut items, &f_id, "2026-11-27T10:12:00.000+08:00").unwrap();
         assert_eq!(names(&items), vec!["D", "F", "E", "C", "B", "A"]);
+    }
+
+    #[test]
+    fn promote_unpinned_text_moves_below_pinned_persists_on_reload_and_ignores_images_or_pinned() {
+        let mut items = Vec::new();
+        add_clipboard_item(&mut items, mk_text("t1", "2026-11-27T10:00:01Z"), true, 100);
+        add_clipboard_item(&mut items, mk_img("IMG1", 1024, "2026-11-27T10:00:02Z"), true, 100);
+        add_clipboard_item(&mut items, mk_text("t2", "2026-11-27T10:00:03Z"), true, 100);
+        add_clipboard_item(&mut items, mk_text("p1", "2026-11-27T10:00:04Z"), true, 100);
+        add_clipboard_item(&mut items, mk_text("p2", "2026-11-27T10:00:05Z"), true, 100);
+
+        let p1_id = items.iter().find(|x| x.content.as_deref() == Some("p1")).unwrap().id.clone();
+        let p2_id = items.iter().find(|x| x.content.as_deref() == Some("p2")).unwrap().id.clone();
+        let t1_id = items.iter().find(|x| x.content.as_deref() == Some("t1")).unwrap().id.clone();
+        let img_id = items.iter().find(|x| x.is_image()).unwrap().id.clone();
+
+        toggle_pin_item(&mut items, &p1_id, "2026-11-27T10:01:00Z").unwrap();
+        toggle_pin_item(&mut items, &p2_id, "2026-11-27T10:02:00Z").unwrap();
+
+        fn labels(v: &[ClipboardItem]) -> Vec<String> {
+            v.iter()
+                .map(|i| {
+                    if i.is_image() {
+                        format!("IMG:{}", i.image_hash.as_deref().unwrap_or(""))
+                    } else {
+                        i.content.clone().unwrap_or_default()
+                    }
+                })
+                .collect()
+        }
+
+        // 初始顺序：置顶区 [p2, p1]，普通区 [t2, IMG1, t1]
+        assert_eq!(labels(&items), vec!["p2", "p1", "t2", "IMG:IMG1", "t1"]);
+
+        // 1. 已手动置顶项不触发上浮
+        assert!(!promote_unpinned_text_to_top(&mut items, &p1_id, "2026-11-27T10:05:00Z"));
+        assert_eq!(labels(&items), vec!["p2", "p1", "t2", "IMG:IMG1", "t1"]);
+
+        // 2. 图片项不触发上浮
+        assert!(!promote_unpinned_text_to_top(&mut items, &img_id, "2026-11-27T10:05:01Z"));
+        assert_eq!(labels(&items), vec!["p2", "p1", "t2", "IMG:IMG1", "t1"]);
+
+        // 3. 不存在的 ID 返回 false
+        assert!(!promote_unpinned_text_to_top(&mut items, "missing-id", "2026-11-27T10:05:02Z"));
+
+        // 4. 普通文本 t1 上浮至普通区第 1 位（置顶区下方），并刷新 created_at
+        assert!(promote_unpinned_text_to_top(&mut items, &t1_id, "2026-11-27T10:06:00Z"));
+        assert_eq!(labels(&items), vec!["p2", "p1", "t1", "t2", "IMG:IMG1"]);
+        assert_eq!(items[2].created_at, "2026-11-27T10:06:00Z");
+
+        // 5. 已在普通区第 1 位的 t1 再次上浮，位置不变且时间刷新
+        assert!(promote_unpinned_text_to_top(&mut items, &t1_id, "2026-11-27T10:07:00Z"));
+        assert_eq!(labels(&items), vec!["p2", "p1", "t1", "t2", "IMG:IMG1"]);
+        assert_eq!(items[2].created_at, "2026-11-27T10:07:00Z");
+
+        // 6. 模拟重启重新加载 sort_on_load，顺序完全保持
+        assert!(!sort_on_load(&mut items));
+        assert_eq!(labels(&items), vec!["p2", "p1", "t1", "t2", "IMG:IMG1"]);
+
+        // 7. 灌满 100 条旧文本后将最旧一条上浮，再触发折半淘汰时刚用过的旧文本不被误删
+        let mut cap_items = Vec::new();
+        for i in 0..100 {
+            add_clipboard_item(
+                &mut cap_items,
+                mk_text(&format!("old-{i}"), &format!("2026-11-27T09:00:{:02}Z", i % 60)),
+                true,
+                100,
+            );
+        }
+        let oldest_id = cap_items.last().unwrap().id.clone();
+        let oldest_content = cap_items.last().unwrap().content.clone();
+        assert!(promote_unpinned_text_to_top(&mut cap_items, &oldest_id, "2026-11-27T12:00:00Z"));
+        add_clipboard_item(&mut cap_items, mk_text("trigger-evict", "2026-11-27T12:01:00Z"), true, 100);
+        assert!(
+            cap_items.iter().any(|x| x.content == oldest_content),
+            "刚上浮到顶部的旧文本不应在折半淘汰中被移除"
+        );
     }
 }

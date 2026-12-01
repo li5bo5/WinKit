@@ -248,6 +248,7 @@ pub struct AppSettings {
     pub content_font_size: i32,
     pub paste_max_items: i32,
     pub paste_enable_text_deduplication: bool,
+    pub paste_move_to_top_on_use: bool,
     pub paste_enable_monitoring: bool,
     pub paste_remember_scroll_position: bool,
     pub clipboard_image_retention_days: i32,
@@ -309,6 +310,7 @@ impl Default for AppSettings {
             content_font_size: DEFAULT_CONTENT_FONT_SIZE,
             paste_max_items: 300,
             paste_enable_text_deduplication: true,
+            paste_move_to_top_on_use: true,
             paste_enable_monitoring: true,
             paste_remember_scroll_position: false,
             clipboard_image_retention_days: 15,
@@ -551,6 +553,7 @@ mod tests {
         assert!(json.contains("\"HotkeyClipboardToggle\":\"Win+V\""));
         assert!(json.contains("\"ThemeMode\":\"System\""));
         assert!(json.contains("\"ContentFontSize\":13"));
+        assert!(json.contains("\"PasteMoveToTopOnUse\":true"));
 
         let parsed: AppSettings = serde_json::from_str(&json).expect("反序列化 AppSettings 失败");
         assert_eq!(parsed, default);
@@ -561,6 +564,7 @@ mod tests {
         let legacy: AppSettings =
             serde_json::from_str(r#"{"ThemeMode":"Dark"}"#).expect("兼容旧配置失败");
         assert_eq!(legacy.content_font_size, DEFAULT_CONTENT_FONT_SIZE);
+        assert!(legacy.paste_move_to_top_on_use);
 
         assert_eq!(normalize_content_font_size(8), FONT_SIZE_SMALL);
         assert_eq!(normalize_content_font_size(12), FONT_SIZE_SMALL);

@@ -155,6 +155,7 @@ enum ControlId {
     HkClipboard,
     ChkPasteMon,
     ChkPasteDedup,
+    ChkPasteMoveTop,
     ChkPasteScroll,
     CmbPasteMax,
     CmbImgDays,
@@ -234,7 +235,7 @@ fn group_header_step(m: &ContentTypography) -> f32 {
 }
 
 fn estimate_content_height(m: &ContentTypography) -> f32 {
-    4.0 * group_header_step(m) + 21.0 * m.settings_row_h + 4.0 * 12.0 + 3.0 * 12.0 + 16.0
+    4.0 * group_header_step(m) + 22.0 * m.settings_row_h + 4.0 * 12.0 + 3.0 * 12.0 + 16.0
 }
 
 /// 打开或激活偏好设置窗口（用完即毁）。
@@ -824,7 +825,7 @@ fn render_settings() {
             // ── 分组 3：剪贴板 ──
             draw_text(ctx, "剪贴板", &fmt_bold, RectF::new(card_x + 2.0, y, card_w, grp_label_h), p.text_primary);
             y += grp_step;
-            let card3_h = 8.0 * row_h + 12.0;
+            let card3_h = 9.0 * row_h + 12.0;
             draw_card(ctx, RectF::new(card_x, y, card_w, card3_h), p);
             ry = y + 6.0;
             let hk2_rc = draw_hotkey_row(
@@ -841,6 +842,9 @@ fn render_settings() {
             ry += row_h;
             let c6 = draw_check_row(ctx, gpu, p, &m, card_x, card_w, ry, "启用历史文本自动去重", st.draft.paste_enable_text_deduplication, st.hovered_control == Some(ControlId::ChkPasteDedup));
             hits.push(HitItem { id: ControlId::ChkPasteDedup, rect: c6 });
+            ry += row_h;
+            let c_move_top = draw_check_row(ctx, gpu, p, &m, card_x, card_w, ry, "粘贴文本后自动移至顶部", st.draft.paste_move_to_top_on_use, st.hovered_control == Some(ControlId::ChkPasteMoveTop));
+            hits.push(HitItem { id: ControlId::ChkPasteMoveTop, rect: c_move_top });
             ry += row_h;
             let c7 = draw_check_row(ctx, gpu, p, &m, card_x, card_w, ry, "记忆剪贴板列表滚动位置", st.draft.paste_remember_scroll_position, st.hovered_control == Some(ControlId::ChkPasteScroll));
             hits.push(HitItem { id: ControlId::ChkPasteScroll, rect: c7 });
@@ -1624,6 +1628,11 @@ unsafe extern "system" fn settings_wnd_proc(
                         ControlId::ChkPasteDedup => {
                             st.draft.paste_enable_text_deduplication =
                                 !st.draft.paste_enable_text_deduplication;
+                            return PostAct::Redraw;
+                        }
+                        ControlId::ChkPasteMoveTop => {
+                            st.draft.paste_move_to_top_on_use =
+                                !st.draft.paste_move_to_top_on_use;
                             return PostAct::Redraw;
                         }
                         ControlId::ChkPasteScroll => {
