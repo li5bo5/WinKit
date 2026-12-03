@@ -20,7 +20,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, ID2D1DeviceContext, ID2D1RenderTarget,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT, ID2D1DeviceContext, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::Gdi::{
     COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, ClientToScreen,
@@ -909,6 +909,35 @@ fn build_para_format() -> PARAFORMAT {
     }
 }
 
+/// 计算单行输入框在物理像素下的垂直居中内部文本区域（与 `Microsoft YaHei UI` 单行实测行高对齐）。
+pub fn compute_single_line_centered_rect_px(
+    frame_x_dip: f32,
+    frame_y_dip: f32,
+    frame_w_dip: f32,
+    frame_h_dip: f32,
+    font_dip: f32,
+    pad_x_dip: f32,
+    scale: f32,
+) -> RECT {
+    let frame_l = (frame_x_dip * scale).round() as i32;
+    let frame_t = (frame_y_dip * scale).round() as i32;
+    let frame_r = ((frame_x_dip + frame_w_dip) * scale).round() as i32;
+    let frame_b = ((frame_y_dip + frame_h_dip) * scale).round() as i32;
+    let frame_h_px = (frame_b - frame_t).max(1);
+    let line_px = (font_dip * 1.275 * scale).round().max(12.0) as i32;
+    let pad_x = (pad_x_dip * scale).round() as i32;
+    let min_pad_y = (2.0 * scale).round() as i32;
+    let top_pad = ((frame_h_px - line_px) / 2).max(min_pad_y);
+    let top = frame_t + top_pad;
+    let bottom = (frame_b - top_pad).max(top + line_px).min(frame_b - 1).max(top + 1);
+    RECT {
+        left: frame_l + pad_x,
+        top,
+        right: (frame_r - pad_x).max(frame_l + pad_x + 10),
+        bottom,
+    }
+}
+
 /// 正式版无窗口 `Msftedit` 富文本输入框。
 pub struct WindowlessRichEdit {
     host_ptr: *mut NativeTextHost,
@@ -946,13 +975,13 @@ impl WindowlessRichEdit {
             is_dark: AtomicBool::new(is_dark),
             char_fmt: Cell::new(build_char_format(font_dip, font_weight, is_dark, dpi)),
             para_fmt: Cell::new(build_para_format()),
-            caret_x: AtomicI32::new(rect_px.left + 2),
-            caret_y: AtomicI32::new(rect_px.top + 2),
+            caret_x: AtomicI32::new(rect_px.left),
+            caret_y: AtomicI32::new(rect_px.top),
             caret_w: AtomicI32::new(1),
             caret_h: AtomicI32::new(
-                ((font_dip * 1.40) * (dpi.max(96) as f32 / 96.0))
+                ((font_dip * 1.28) * (dpi.max(96) as f32 / 96.0))
                     .round()
-                    .max(14.0) as i32,
+                    .max(12.0) as i32,
             ),
             caret_flags: AtomicI32::new(0),
             last_caret_touch_ms: Cell::new(Instant::now()),
@@ -1562,20 +1591,26 @@ impl WindowlessRichEdit {
                     };
                     d2d_ctx.PushAxisAlignedClip(&clip_px, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-                    let caret_w_px = (cw as f32).max((sx * 1.35).round().max(1.0));
+                    let caret_w_px = (cw as f32).max((sx * 1.5).round().max(1.0));
+                    let inset_y = (1.0 * sy).round().max(1.0);
                     let x0 = (cx as f32)
                         .clamp(rc.left as f32, (rc.right as f32 - caret_w_px).max(rc.left as f32));
-                    let y0 = (cy as f32 + 1.0).max(rc.top as f32);
-                    let y1 = (cy as f32 + ch as f32 - 1.0).min(rc.bottom as f32);
+                    let y0 = (cy as f32 + inset_y).max(rc.top as f32);
+                    let y1 = (cy as f32 + ch as f32 - inset_y).min(rc.bottom as f32);
                     if y1 > y0
                         && let Ok(brush) = d2d_ctx.CreateSolidColorBrush(&caret_color, None)
                     {
-                        d2d_ctx.FillRectangle(
-                            &D2D_RECT_F {
-                                left: x0,
-                                top: y0,
-                                right: x0 + caret_w_px,
-                                bottom: y1,
+                        let r = caret_w_px * 0.5;
+                        d2d_ctx.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: x0,
+                                    top: y0,
+                                    right: x0 + caret_w_px,
+                                    bottom: y1,
+                                },
+                                radiusX: r,
+                                radiusY: r,
                             },
                             &brush,
                         );
@@ -1805,15 +1840,18 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-            for dpi in [96u32, 120u32, 144u32] {
+            for dpi in [96u32, 120u32, 144u32, 192u32] {
                 let scale = dpi as f32 / 96.0;
-                let frame_w_dip = 240.0f32 - 28.0;
-                let pad_x = (8.0 * scale).round() as i32;
-                let pad_y = (5.0 * scale).floor() as i32;
-                let frame_t = (36.0 * scale).round() as i32;
-                let frame_l = (14.0 * scale).round() as i32;
-                let frame_r = ((14.0 + frame_w_dip) * scale).round() as i32;
+                let frame_w_dip = 260.0f32 - 32.0;
+                let pad_x = (10.0 * scale).round() as i32;
+                let pad_top = (7.0 * scale).round() as i32;
+                let pad_bot = (7.0 * scale).floor() as i32;
+                let frame_t = (42.0 * scale).round() as i32;
+                let frame_l = (16.0 * scale).round() as i32;
+                let frame_r = ((16.0 + frame_w_dip) * scale).round() as i32;
                 let inner_w = frame_r - frame_l - pad_x * 2;
+                let font_dip = 13.0f32;
+                let min_inner = (font_dip * 1.28).max(16.0);
 
                 let test_hwnd = CreateWindowExW(
                     Default::default(),
@@ -1822,8 +1860,8 @@ mod tests {
                     WS_POPUP,
                     0,
                     0,
-                    (240.0 * scale).round() as i32,
-                    (360.0 * scale).round() as i32,
+                    (260.0 * scale).round() as i32,
+                    (400.0 * scale).round() as i32,
                     None,
                     None,
                     None,
@@ -1833,9 +1871,9 @@ mod tests {
 
                 let init_inner = RECT {
                     left: frame_l + pad_x,
-                    top: frame_t + pad_y,
+                    top: frame_t + pad_top,
                     right: frame_r - pad_x,
-                    bottom: frame_t + pad_y + ((15.0 * scale).round() as i32),
+                    bottom: frame_t + pad_top + ((min_inner * scale).round() as i32),
                 };
                 let mut edit = WindowlessRichEdit::new(
                     test_hwnd,
@@ -1843,7 +1881,7 @@ mod tests {
                     0x5400,
                     init_inner,
                     dpi,
-                    12.0,
+                    font_dip,
                     400,
                     false,
                 )
@@ -1851,20 +1889,22 @@ mod tests {
 
                 // 1. 新打开空文本：光标在输入框内上下对称居中（误差 <= 1px）
                 let nat_px = edit.measure_natural_height_px(inner_w);
-                let frame_b = ((36.0 + (nat_px as f32 / scale).max(15.0) + 10.0) * scale).round() as i32;
+                let frame_b =
+                    ((42.0 + (nat_px as f32 / scale).max(min_inner) + 14.0) * scale).round() as i32;
                 let inner = RECT {
                     left: frame_l + pad_x,
-                    top: frame_t + pad_y,
+                    top: frame_t + pad_top,
                     right: frame_r - pad_x,
-                    bottom: frame_b - pad_y,
+                    bottom: frame_b - pad_bot,
                 };
                 edit.set_bounds_and_theme(inner, dpi, false);
                 edit.set_focus(true);
                 edit.reset_scroll_top_and_refresh_caret();
 
                 let (_, cy, _, ch) = edit.caret_info_px();
-                let y0 = (cy + 1).max(inner.top);
-                let y1 = (cy + ch - 1).min(inner.bottom);
+                let inset_y = (1.0 * scale).round().max(1.0) as i32;
+                let y0 = (cy + inset_y).max(inner.top);
+                let y1 = (cy + ch - inset_y).min(inner.bottom);
                 let top_gap = y0 - frame_t;
                 let bot_gap = frame_b - y1;
                 assert!(
@@ -1873,16 +1913,17 @@ mod tests {
                 );
 
                 // 2. 连续按 10 次换行并逐步扩容：首行不被滚出、光标不缩成短棍、底部无多余空白
-                let min_expected_caret_h = (12.0 * 1.2 * scale).floor() as i32;
+                let min_expected_caret_h = (font_dip * 1.2 * scale).floor() as i32;
                 for step in 1..=10 {
                     edit.insert_newline_undoable();
                     let nat = edit.measure_natural_height_px(inner_w);
-                    let fb = ((36.0 + (nat as f32 / scale).max(15.0) + 10.0) * scale).round() as i32;
+                    let fb = ((42.0 + (nat as f32 / scale).max(min_inner) + 14.0) * scale).round()
+                        as i32;
                     let rc = RECT {
                         left: frame_l + pad_x,
-                        top: frame_t + pad_y,
+                        top: frame_t + pad_top,
                         right: frame_r - pad_x,
-                        bottom: fb - pad_y,
+                        bottom: fb - pad_bot,
                     };
                     edit.set_bounds_and_theme(rc, dpi, false);
                     edit.reset_scroll_top_and_refresh_caret();
@@ -1903,6 +1944,80 @@ mod tests {
                 }
 
                 drop(edit);
+                let _ = DestroyWindow(test_hwnd);
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_search_caret_and_text_centering_regression() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+            // 覆盖 4 档字号的搜索框尺寸与 4 档系统 DPI
+            let presets = [
+                (116.0f32, 24.0f32, 10.5f32),
+                (124.0f32, 26.0f32, 11.5f32),
+                (138.0f32, 28.0f32, 13.0f32),
+                (152.0f32, 30.0f32, 14.0f32),
+            ];
+            for dpi in [96u32, 120u32, 144u32, 192u32] {
+                let scale = dpi as f32 / 96.0;
+                let test_hwnd = CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!("winkit_clip_search_regression"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    (320.0 * scale).round() as i32,
+                    (80.0 * scale).round() as i32,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("测试宿主 HWND 创建失败");
+
+                for (sw, sh, font_dip) in presets {
+                    let fx = 80.0f32;
+                    let fy = 7.0f32;
+                    let frame_t = (fy * scale).round() as i32;
+                    let frame_b = ((fy + sh) * scale).round() as i32;
+                    let expected_left = ((fx + 8.0) * scale).round() as i32;
+                    let inner = compute_single_line_centered_rect_px(fx, fy, sw, sh, font_dip, 8.0, scale);
+                    assert_eq!(inner.left, expected_left, "搜索框水平起点应与占位符 8 DIP 精确重合");
+
+                    let mut search = WindowlessRichEdit::new(
+                        test_hwnd,
+                        EditKind::SingleLineSearch { max_chars: 18 },
+                        0x5600,
+                        inner,
+                        dpi,
+                        font_dip,
+                        400,
+                        true,
+                    )
+                    .expect("SingleLineSearch 创建失败");
+                    search.set_focus(true);
+                    search.reset_scroll_top_and_refresh_caret();
+
+                    let (cx, cy, _, ch) = search.caret_info_px();
+                    assert!(
+                        (cx - expected_left).abs() <= 1,
+                        "DPI={dpi} font={font_dip} 空搜索框光标 X 偏离占位符起点: cx={cx}, expected={expected_left}"
+                    );
+                    let inset_y = (1.0 * scale).round().max(1.0) as i32;
+                    let y0 = (cy + inset_y).max(inner.top);
+                    let y1 = (cy + ch - inset_y).min(inner.bottom);
+                    let top_gap = y0 - frame_t;
+                    let bot_gap = frame_b - y1;
+                    assert!(
+                        (bot_gap - top_gap).abs() <= 2,
+                        "DPI={dpi} font={font_dip} 搜索框光标未垂直居中: top_gap={top_gap}px, bot_gap={bot_gap}px, ch={ch}"
+                    );
+                    drop(search);
+                }
                 let _ = DestroyWindow(test_hwnd);
             }
         }

@@ -576,6 +576,7 @@ mod tests {
 
         assert_eq!(format_display_version("3.0.0"), "3.0");
         assert_eq!(format_display_version("3.0.1"), "3.0.1");
+        assert_eq!(format_display_version("3.1.0"), "3.1");
     }
 
     #[test]

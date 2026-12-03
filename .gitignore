@@ -18,10 +18,9 @@ AGENTS.md
 *.sqlite3
 *.log
 
-## ── Rust / Cargo 构建产物与锁文件 (Rust Build Artifacts) ─────
+## ── Rust / Cargo 构建产物 (Rust Build Artifacts) ─────────────
 /target/
 **/target/
-Cargo.lock
 
 ## ── 打包产物与发布输出 (Publish & Release Artifacts) ─────────
 /Publish/

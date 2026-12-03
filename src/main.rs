@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -78,10 +78,10 @@ use winkit::ui::windows::quick_phrase::{
 };
 use winkit::ui::windows::settings::{
     SettingsCallbacks, close_settings_window, handle_settings_hotkey_captured,
-    show_settings_window, update_settings_theme,
+    show_settings_window, sync_settings_todo_layer_if_open, update_settings_theme,
 };
 use winkit::ui::windows::todo_edit::{close_todo_edit_dialog, set_auxiliary_popup_hwnds};
-use winkit::ui::windows::todo_history::close_todo_history_window;
+use winkit::ui::windows::todo_history::{close_todo_history_window, refresh_todo_history_if_open};
 use winkit::ui::windows::todo_main::{
     TodoHostCallbacks, apply_todo_settings, flush_todo_storage, init_todo_main_window,
     open_todo_history, reset_todo_to_default_bounds, todo_main_hwnd, toggle_todo_visibility,
@@ -134,19 +134,34 @@ fn main() -> ExitCode {
 
     // 3. 系统级单实例互斥锁检测
     let _single_instance = match SingleInstanceGuard::acquire() {
-        Some(guard) => guard,
-        None => {
+        SingleInstanceOutcome::Acquired(guard) => guard,
+        SingleInstanceOutcome::AlreadyRunning => {
             show_already_running_notice();
             return ExitCode::SUCCESS;
+        }
+        SingleInstanceOutcome::Failed => {
+            show_native_warning_box(
+                "WinKit 启动失败",
+                "无法创建系统单实例互斥锁，请检查当前系统账户权限或资源状态。",
+            );
+            return ExitCode::FAILURE;
         }
     };
 
     // 4. 初始化便携目录、异常恢复、16KB .session.diag 与全局 panic hook
     let paths = AppPaths::from_current_exe().unwrap_or_else(|_| AppPaths::from_base_dir("."));
-    init_diagnostics(paths.clone());
+    let data_dir_err = init_diagnostics(paths.clone());
     register_step_recorder(record_step);
     install_panic_hook();
     check_and_sync_auto_start_path();
+    if let Err(err) = data_dir_err {
+        show_native_warning_box(
+            "WinKit 目录权限提醒",
+            &format!(
+                "无法在程序同级目录创建或写入 Data 数据文件夹（{err}）。\n当前会话中的设置、待办与剪贴板记录将无法保存，请将整个 WinKit 文件夹移至有写入权限的位置运行。"
+            ),
+        );
+    }
 
     // 5. 加载配置与主题色板
     let settings_store = Rc::new(SettingsStore::new(
@@ -159,6 +174,10 @@ fn main() -> ExitCode {
     // 6. 创建全进程共享 GPU 引擎与隐形主消息调度窗口
     let Ok(gpu) = SharedGpu::new().map(Rc::new) else {
         shutdown_diagnostics("GpuInitFailed");
+        show_native_warning_box(
+            "WinKit 启动失败",
+            "图形渲染组件初始化失败（Direct3D 11 / DirectComposition 及软件回退均不可用），程序即将退出。",
+        );
         return ExitCode::FAILURE;
     };
     gpu.set_content_font_size(settings.content_font_size);
@@ -177,7 +196,7 @@ fn main() -> ExitCode {
         paths.recycle_bin(),
         true,
     ));
-    let clip_store = Rc::new(DebouncedJsonLinesStorage::<ClipboardItem>::new(
+    let clip_store = Arc::new(DebouncedJsonLinesStorage::<ClipboardItem>::new(
         paths.clipboard(),
         true,
     ));
@@ -211,7 +230,7 @@ fn main() -> ExitCode {
         settings.clone(),
         palette,
         paths.clone(),
-        Rc::clone(&clip_store),
+        Arc::clone(&clip_store),
         Arc::clone(&paste_guard),
     );
     let phrase_hwnd = init_quick_phrase_window(
@@ -250,6 +269,12 @@ fn main() -> ExitCode {
     let hooks = GlobalHooksGuard::install(dispatcher_hwnd);
     let (kb_ok, mouse_ok) = hooks.install_status();
     record_step("Hooks", &format!("钩子安装状态 kb={kb_ok}, mouse={mouse_ok}"));
+    if !kb_ok || !mouse_ok {
+        tray.show_warning_balloon(
+            "WinKit 热键/钩子提醒",
+            "全局钩子安装未完全成功（可能被安全软件拦截），全局快捷键或点击外部自动收起功能将受限。",
+        );
+    }
 
     APP_RUNTIME.with(|cell| {
         *cell.borrow_mut() = Some(AppRuntime {
@@ -289,6 +314,10 @@ fn main() -> ExitCode {
 }
 
 fn graceful_cleanup(reason: &str) {
+    static CLEANED_UP: AtomicBool = AtomicBool::new(false);
+    if CLEANED_UP.swap(true, Ordering::AcqRel) {
+        return;
+    }
     close_tray_menu();
     close_todo_edit_dialog();
     close_todo_history_window();
@@ -327,14 +356,21 @@ fn graceful_cleanup(reason: &str) {
 }
 
 fn save_settings_silent(new_s: AppSettings) {
-    APP_RUNTIME.with(|cell| {
+    let layer_pair = (new_s.todo_is_pinned, new_s.todo_is_pass_through);
+    let layer_changed = APP_RUNTIME.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(rt) = guard.as_mut()
         {
+            let changed = (rt.settings.todo_is_pinned, rt.settings.todo_is_pass_through) != layer_pair;
             rt.settings = rt.settings.merge_todo_window_state(&new_s);
             let _ = rt.settings_store.save(&rt.settings);
+            return changed;
         }
+        false
     });
+    if layer_changed {
+        sync_settings_todo_layer_if_open(layer_pair.0, layer_pair.1);
+    }
 }
 
 /// 仅刷新全部窗口主题色板、窗口材质与全局内容字号（绝不触发后台图片清理或重置剪贴板轮询周期）。
@@ -354,6 +390,7 @@ fn broadcast_theme_only(theme_mode: &str, opacity: i32, content_font_size: i32) 
     update_about_theme(palette);
     update_settings_theme(palette);
     update_tray_menu_theme(palette);
+    refresh_todo_history_if_open(Some(palette));
 }
 
 fn apply_and_save_full_settings(new_s: AppSettings) {
@@ -462,16 +499,28 @@ fn is_theme_setting_change(lparam: LPARAM) -> bool {
         return true;
     }
     let ptr = lparam.0 as *const u16;
+    let mut ascii_buf = [0u8; 32];
     let mut len = 0usize;
     unsafe {
-        while len < 64 && *ptr.add(len) != 0 {
+        while len < ascii_buf.len() {
+            let ch = ptr.add(len).read_unaligned();
+            if ch == 0 {
+                break;
+            }
+            if ch > 0x7F {
+                return false;
+            }
+            ascii_buf[len] = ch as u8;
             len += 1;
         }
-        let slice = std::slice::from_raw_parts(ptr, len);
-        let name = String::from_utf16_lossy(slice);
-        name.eq_ignore_ascii_case("ImmersiveColorSet")
-            || name.eq_ignore_ascii_case("WindowsThemeElement")
+        // 若超过 32 个字符仍未遇到终止符，必不属于目标短键名
+        if len == ascii_buf.len() && ptr.add(len).read_unaligned() != 0 {
+            return false;
+        }
     }
+    let name = &ascii_buf[..len];
+    name.eq_ignore_ascii_case(b"ImmersiveColorSet")
+        || name.eq_ignore_ascii_case(b"WindowsThemeElement")
 }
 
 fn refresh_system_theme_if_auto() {
@@ -708,15 +757,23 @@ struct SingleInstanceGuard {
     handle: HANDLE,
 }
 
+enum SingleInstanceOutcome {
+    Acquired(SingleInstanceGuard),
+    AlreadyRunning,
+    Failed,
+}
+
 impl SingleInstanceGuard {
-    fn acquire() -> Option<Self> {
+    fn acquire() -> SingleInstanceOutcome {
         unsafe {
-            let handle = CreateMutexW(None, true, SINGLE_INSTANCE_MUTEX_NAME).ok()?;
+            let Ok(handle) = CreateMutexW(None, true, SINGLE_INSTANCE_MUTEX_NAME) else {
+                return SingleInstanceOutcome::Failed;
+            };
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(handle);
-                return None;
+                return SingleInstanceOutcome::AlreadyRunning;
             }
-            Some(Self { handle })
+            SingleInstanceOutcome::Acquired(Self { handle })
         }
     }
 }
@@ -835,8 +892,8 @@ impl DiagnosticRuntime {
     }
 }
 
-fn init_diagnostics(paths: AppPaths) {
-    let _ = paths.ensure_directories();
+fn init_diagnostics(paths: AppPaths) -> std::io::Result<()> {
+    let dir_res = paths.ensure_directories();
 
     let session_diag_path = paths.session_diag();
     if let Some(previous) = recover_and_remove_session_diag(&session_diag_path) {
@@ -874,6 +931,7 @@ fn init_diagnostics(paths: AppPaths) {
     if let Ok(mut guard) = cell.lock() {
         *guard = Some(runtime);
     }
+    dir_res
 }
 
 fn record_step(module: &str, action: &str) {

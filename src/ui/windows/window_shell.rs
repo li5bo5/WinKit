@@ -202,10 +202,6 @@ impl ResizeSession {
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-
     /// 记录缩放起点（调用方在释放 `RefCell` 借用后执行 `SetCapture(hwnd)`）。
     pub fn begin(&mut self, width_dip: f32, height_dip: f32) {
         let mut pt = POINT::default();

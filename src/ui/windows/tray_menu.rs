@@ -27,7 +27,7 @@ use crate::ui::gpu::SharedGpu;
 use crate::ui::surface::WindowSurface;
 use crate::ui::tokens::RADIUS_WINDOW;
 use crate::ui::widgets::{
-    RectF, draw_hairline_separator, draw_row_highlight, draw_text, draw_window_shell,
+    RectF, draw_hairline_separator_inset, draw_row_highlight, draw_text, draw_window_shell,
 };
 use crate::ui::windows::window_shell::{
     apply_wm_dpichanged, paint_window, register_window_class, track_mouse_leave,
@@ -289,7 +289,7 @@ pub fn close_tray_menu() {
 fn item_rect(idx: usize, menu_w: f32, item_h: f32) -> RectF {
     let extra_sep = if idx >= 2 { SEP_H } else { 0.0 };
     let y = PAD_Y + idx as f32 * item_h + extra_sep;
-    RectF::new(6.0, y + 1.0, menu_w - 12.0, item_h - 2.0)
+    RectF::new(5.0, y + 1.0, menu_w - 10.0, item_h - 2.0)
 }
 
 fn hit_test_item(st: &TrayMenuState, mx: f32, my: f32) -> Option<usize> {
@@ -318,22 +318,28 @@ fn render_tray_menu() {
             draw_window_shell(ctx, menu_w, menu_h, p, false);
 
             let fmt_item = gpu.fmt_body_sm();
-            for (i, (label, _)) in MENU_ITEMS.iter().enumerate() {
+            for (i, (label, action)) in MENU_ITEMS.iter().enumerate() {
                 let rc = item_rect(i, menu_w, item_h);
-                if hovered == Some(i) {
+                let is_hov = hovered == Some(i);
+                if is_hov {
                     draw_row_highlight(ctx, rc, false, p);
                 }
+                let text_col = if is_hov && *action == TrayMenuAction::Exit {
+                    p.error_text
+                } else {
+                    p.text_primary
+                };
                 draw_text(
                     ctx,
                     label,
                     &fmt_item,
-                    RectF::new(rc.x + 12.0, rc.y, rc.w - 20.0, rc.h),
-                    p.text_primary,
+                    RectF::new(rc.x + 11.0, rc.y, (rc.w - 18.0).max(20.0), rc.h),
+                    text_col,
                 );
             }
 
             let sep_y = PAD_Y + item_h * 2.0 + SEP_H * 0.5;
-            draw_hairline_separator(ctx, sep_y, menu_w, p);
+            draw_hairline_separator_inset(ctx, sep_y, 10.0, menu_w - 10.0, p);
         });
     });
 }

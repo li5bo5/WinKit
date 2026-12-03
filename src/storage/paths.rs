@@ -96,6 +96,29 @@ impl AppPaths {
         fs::create_dir_all(self.clipboard_thumbnails_dir())?;
         Ok(())
     }
+
+    /// 从任意历史绝对/相对路径中提取安全的纯 `.png` 文件名（拒绝空串、路径穿越与非 PNG 后缀）。
+    pub fn extract_png_filename(raw: &str) -> Option<&str> {
+        let name = raw.trim().rsplit(['\\', '/']).next()?.trim();
+        if name.len() <= 4 || name.contains("..") || name.contains(':') || name.contains('\0') {
+            return None;
+        }
+        let is_png = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+        is_png.then_some(name)
+    }
+
+    /// 将条目记录的原图路径始终定位到当前 `Data/clipboard/images/<filename>.png`。
+    pub fn resolve_clipboard_image_path(&self, raw: &str) -> Option<PathBuf> {
+        Self::extract_png_filename(raw).map(|name| self.clipboard_images_dir().join(name))
+    }
+
+    /// 将条目记录的缩略图路径始终定位到当前 `Data/clipboard/thumbnails/<filename>.png`。
+    pub fn resolve_clipboard_thumb_path(&self, raw: &str) -> Option<PathBuf> {
+        Self::extract_png_filename(raw).map(|name| self.clipboard_thumbnails_dir().join(name))
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +178,23 @@ mod tests {
         assert!(paths.app_data().is_dir());
         assert!(paths.clipboard_images_dir().is_dir());
         assert!(paths.clipboard_thumbnails_dir().is_dir());
+
+        // 异地迁移旧绝对路径与相对路径均始终定位至当前 Data/clipboard 子目录，且拒绝越界与非 png
+        assert_eq!(
+            paths.resolve_clipboard_image_path(r"D:\OldDir\WinKit\Data\clipboard\images\a1b2.png"),
+            Some(paths.clipboard_images_dir().join("a1b2.png"))
+        );
+        assert_eq!(
+            paths.resolve_clipboard_thumb_path("Data/clipboard/thumbnails/a1b2_thumb.PNG"),
+            Some(paths.clipboard_thumbnails_dir().join("a1b2_thumb.PNG"))
+        );
+        assert!(paths.resolve_clipboard_image_path(r"C:\Windows\System32\cmd.exe").is_none());
+        assert!(paths.resolve_clipboard_image_path("../secret.png").is_some_and(|p| {
+            p == paths.clipboard_images_dir().join("secret.png")
+        }));
+        assert!(AppPaths::extract_png_filename("..").is_none());
+        assert!(AppPaths::extract_png_filename(".png").is_none());
+        assert!(AppPaths::extract_png_filename("").is_none());
 
         let _ = fs::remove_dir_all(&temp_base);
     }

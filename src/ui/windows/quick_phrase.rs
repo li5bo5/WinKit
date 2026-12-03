@@ -20,9 +20,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetWindowRect, HWND_TOPMOST, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_APP, WM_DESTROY,
-    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -53,21 +54,29 @@ use crate::ui::windows::window_shell::{
 const PHRASE_CLASS: PCWSTR = w!("WinKit_QuickPhraseWindow_v3");
 const MAX_WIN_H: f32 = 380.0;
 const MAX_LIST_H: f32 = 320.0;
-const HEADER_H: f32 = 30.0;
 const WARN_H: f32 = 24.0;
+
+fn phrase_header_h(gpu: &SharedGpu) -> f32 {
+    (gpu.content_metrics().title_bar_h - 4.0).max(34.0)
+}
 
 fn phrase_row_h(gpu: &SharedGpu) -> f32 {
     gpu.content_metrics().phrase_row_h
 }
 
-fn desired_window_height_dip(item_count: usize, has_format_error: bool, row_h: f32) -> f32 {
+fn desired_window_height_dip(
+    item_count: usize,
+    has_format_error: bool,
+    header_h: f32,
+    row_h: f32,
+) -> f32 {
     let warn_h = if has_format_error { WARN_H } else { 0.0 };
     let list_h = if item_count == 0 {
         42.0
     } else {
         (item_count as f32 * row_h).min(MAX_LIST_H)
     };
-    (4.0 + HEADER_H + warn_h + list_h + 6.0).min(MAX_WIN_H)
+    (header_h + warn_h + list_h + 8.0).min(MAX_WIN_H)
 }
 
 const WM_APP_HIDE_AFTER_PASTE: u32 = WM_APP + 31;
@@ -196,8 +205,10 @@ pub fn show_quick_phrase_near_caret(target_hwnd: HWND) {
         st.scroll_offset = 0.0;
 
         let m = st.gpu.content_metrics();
+        let hdr_h = phrase_header_h(&st.gpu);
         st.width_dip = m.phrase_win_w;
-        st.height_dip = desired_window_height_dip(st.items.len(), st.has_format_error, m.phrase_row_h);
+        st.height_dip =
+            desired_window_height_dip(st.items.len(), st.has_format_error, hdr_h, m.phrase_row_h);
 
         let pw = (st.width_dip * scale).round() as i32;
         let ph = (st.height_dip * scale).round() as i32;
@@ -290,10 +301,12 @@ pub fn update_quick_phrase_theme(palette: ThemePalette) {
             st.palette = palette;
             if st.is_visible {
                 let m = st.gpu.content_metrics();
+                let hdr_h = phrase_header_h(&st.gpu);
                 let new_w = m.phrase_win_w;
                 let new_h = desired_window_height_dip(
                     st.items.len(),
                     st.has_format_error,
+                    hdr_h,
                     m.phrase_row_h,
                 );
                 let size_changed =
@@ -433,12 +446,13 @@ fn open_phrases_in_notepad() {
     }
 }
 
-fn edit_btn_rect(w_dip: f32) -> RectF {
-    RectF::new(w_dip - H_PAD - 22.0, 7.0, 22.0, 22.0)
+fn edit_btn_rect(w_dip: f32, header_h: f32) -> RectF {
+    RectF::new(w_dip - H_PAD - 22.0, ((header_h - 22.0) * 0.5).round(), 22.0, 22.0)
 }
 
 fn list_viewport(st: &QuickPhraseState) -> RectF {
-    let top = 4.0 + HEADER_H + if st.has_format_error { WARN_H } else { 0.0 };
+    let hdr_h = phrase_header_h(&st.gpu);
+    let top = hdr_h + 2.0 + if st.has_format_error { WARN_H } else { 0.0 };
     RectF::new(0.0, top, st.width_dip, (st.height_dip - top - 6.0).max(20.0))
 }
 
@@ -455,10 +469,11 @@ fn render_phrases() {
         }
         let vp = list_viewport(st);
         let m = st.gpu.content_metrics();
+        let hdr_h = phrase_header_h(&st.gpu);
         let row_h = m.phrase_row_h;
         let content_h = st.items.len() as f32 * row_h;
         let w = st.width_dip;
-        let edit_rc = edit_btn_rect(w);
+        let edit_rc = edit_btn_rect(w, hdr_h);
         let h = st.height_dip;
 
         let Some(surf) = st.surface.as_mut() else {
@@ -470,12 +485,12 @@ fn render_phrases() {
         let _ = surf.render(gpu, |ctx| {
             draw_window_shell(ctx, w, h, p, false);
 
-            let fmt_title = gpu.fmt_phrase_title();
+            let fmt_title = gpu.fmt_title();
             draw_text(
                 ctx,
                 "常用短语",
                 &fmt_title,
-                RectF::new(H_PAD, 4.0, (w - H_PAD * 2.0 - 28.0).max(60.0), HEADER_H),
+                RectF::new(H_PAD, 0.0, (w - H_PAD * 2.0 - 28.0).max(60.0), hdr_h),
                 p.text_primary,
             );
             draw_icon_btn_bg(ctx, edit_rc, st.hovered_edit_btn, false, p);
@@ -490,9 +505,10 @@ fn render_phrases() {
                     p.text_secondary
                 },
             );
+            draw_hairline_separator(ctx, hdr_h - 1.0, w, p);
 
             if st.has_format_error {
-                let warn_rc = RectF::new(H_PAD, 4.0 + HEADER_H, w - H_PAD * 2.0, WARN_H - 4.0);
+                let warn_rc = RectF::new(H_PAD, hdr_h + 2.0, w - H_PAD * 2.0, WARN_H - 4.0);
                 unsafe {
                     if let Ok(bg) = ctx.CreateSolidColorBrush(&p.warning_bg, None) {
                         ctx.FillRoundedRectangle(
@@ -519,7 +535,7 @@ fn render_phrases() {
                 ctx.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
             if st.items.is_empty() {
-                let fmt_empty = gpu.fmt_content_meta_center();
+                let fmt_empty = gpu.fmt_meta_center();
                 draw_text(
                     ctx,
                     "暂无常用短语",
@@ -602,6 +618,10 @@ unsafe extern "system" fn phrase_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_CLOSE => {
+            hide_quick_phrase_window(true);
+            LRESULT(0)
+        }
         WM_PAINT => paint_window(hwnd, render_phrases),
         WM_APP_HIDE_AFTER_PASTE => {
             hide_quick_phrase_window(false);
@@ -698,7 +718,8 @@ unsafe extern "system" fn phrase_wnd_proc(
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
 
-                let new_edit = edit_btn_rect(st.width_dip).contains(mx, my);
+                let hdr_h = phrase_header_h(&st.gpu);
+                let new_edit = edit_btn_rect(st.width_dip, hdr_h).contains(mx, my);
                 let new_row = hit_test_phrase_row(st, mx, my);
                 if new_edit != st.hovered_edit_btn || new_row != st.hovered_idx {
                     st.hovered_edit_btn = new_edit;
@@ -744,7 +765,8 @@ unsafe extern "system" fn phrase_wnd_proc(
                 let scale = st.dpi as f32 / 96.0;
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-                if edit_btn_rect(st.width_dip).contains(mx, my) {
+                let hdr_h = phrase_header_h(&st.gpu);
+                if edit_btn_rect(st.width_dip, hdr_h).contains(mx, my) {
                     return ClickAct::EditFile;
                 }
                 if let Some(i) = hit_test_phrase_row(st, mx, my) {

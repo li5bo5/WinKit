@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
@@ -22,8 +23,8 @@ use crate::platform::theme_sys::ThemePalette;
 use crate::ui::backdrop::apply_window_backdrop;
 use crate::ui::gpu::SharedGpu;
 use crate::ui::surface::WindowSurface;
-use crate::ui::tokens::RADIUS_WINDOW;
-use crate::ui::widgets::{RectF, draw_text, draw_window_shell};
+use crate::ui::tokens::{H_PAD, RADIUS_WINDOW};
+use crate::ui::widgets::{RectF, draw_card, draw_text, draw_window_shell};
 use crate::ui::windows::window_shell::{
     apply_wm_dpichanged, begin_caption_drag_and_clamp, center_rect_on_primary_px, paint_window,
     register_window_class, sync_window_dpi_size, track_mouse_leave,
@@ -217,20 +218,37 @@ fn render_about() {
         let fmt_sm_bold = st.gpu.fmt_body_sm_bold();
         let fmt_meta_center = st.gpu.fmt_meta_center();
 
-        let scale_k = h / 175.0;
+        let scale_k = h / 190.0;
         let w_brand = st.gpu.measure_text_width("WinKit", &fmt_lg).ceil();
-        let w_ver = st.gpu.measure_text_width(&version_str, &fmt_sm).ceil();
-        let gap = 6.0;
-        let start_x = ((w - (w_brand + gap + w_ver)) * 0.5).max(16.0);
+        let w_ver = st.gpu.measure_text_width(&version_str, &fmt_meta_center).ceil();
+        let badge_w = (w_ver + 12.0).max(34.0);
+        let badge_h = (18.0 * scale_k).round().max(17.0);
+        let gap = 8.0;
+        let start_x = ((w - (w_brand + gap + badge_w)) * 0.5).max(H_PAD);
+        let title_y = (16.0 * scale_k).round();
+        let title_h = (28.0 * scale_k).round();
+        let badge_rc = RectF::new(
+            start_x + w_brand + gap,
+            title_y + ((title_h - badge_h) * 0.5).round() + 1.0,
+            badge_w,
+            badge_h,
+        );
 
-        let label_x = 18.0;
-        let label_w = (w * 0.30).round();
-        let val_x = label_x + label_w + 9.0;
-        let val_max_w = (w - val_x - 14.0).max(60.0);
-        let row_h = (20.0 * scale_k).max(20.0);
-        let y1 = (54.0 * scale_k).round();
-        let y2 = (77.0 * scale_k).round();
-        let y3 = (100.0 * scale_k).round();
+        let card_x = H_PAD;
+        let card_w = w - H_PAD * 2.0;
+        let row_h = (22.0 * scale_k).round().max(20.0);
+        let card_pad_y = (8.0 * scale_k).round().max(7.0);
+        let card_y = (52.0 * scale_k).round();
+        let card_h = row_h * 3.0 + card_pad_y * 2.0;
+        let card_rc = RectF::new(card_x, card_y, card_w, card_h);
+
+        let label_x = card_x + 10.0;
+        let label_w = (card_w * 0.28).round();
+        let val_x = label_x + label_w + 8.0;
+        let val_max_w = (card_rc.right() - val_x - 10.0).max(60.0);
+        let y1 = card_y + card_pad_y;
+        let y2 = y1 + row_h;
+        let y3 = y2 + row_h;
 
         let url_text = "github.com/li5bo5/WinKit";
         let link_w = st
@@ -250,28 +268,36 @@ fn render_about() {
         let _ = surf.render(gpu, |ctx| {
             draw_window_shell(ctx, w, h, p, false);
 
-            // 顶部：WinKit + v3.0 实测居中对齐
+            // 顶部：WinKit + 圆角版本徽章垂直居中对齐
             draw_text(
                 ctx,
                 "WinKit",
                 &fmt_lg,
-                RectF::new(start_x, (15.0 * scale_k).round(), w_brand + 4.0, (28.0 * scale_k).round()),
+                RectF::new(start_x, title_y, w_brand + 4.0, title_h),
                 p.text_primary,
             );
-            draw_text(
-                ctx,
-                &version_str,
-                &fmt_sm,
-                RectF::new(
-                    start_x + w_brand + gap,
-                    (20.0 * scale_k).round(),
-                    w_ver + 8.0,
-                    (22.0 * scale_k).round(),
-                ),
-                p.text_secondary,
-            );
+            unsafe {
+                let fill_rr = D2D1_ROUNDED_RECT {
+                    rect: badge_rc.to_d2d(),
+                    radiusX: badge_h * 0.5,
+                    radiusY: badge_h * 0.5,
+                };
+                if let Ok(bg) = ctx.CreateSolidColorBrush(&p.control_bg, None) {
+                    ctx.FillRoundedRectangle(&fill_rr, &bg);
+                }
+                let stroke_rr = D2D1_ROUNDED_RECT {
+                    rect: badge_rc.inset(0.5, 0.5).to_d2d(),
+                    radiusX: (badge_h * 0.5 - 0.5).max(1.0),
+                    radiusY: (badge_h * 0.5 - 0.5).max(1.0),
+                };
+                if let Ok(bd) = ctx.CreateSolidColorBrush(&p.control_border, None) {
+                    ctx.DrawRoundedRectangle(&stroke_rr, &bd, 1.0, None);
+                }
+            }
+            draw_text(ctx, &version_str, &fmt_meta_center, badge_rc, p.accent_text);
 
-            // 中部信息表
+            // 中部统一风格信息卡片
+            draw_card(ctx, card_rc, p);
             draw_text(ctx, "作者:", &fmt_sm_right, RectF::new(label_x, y1, label_w, row_h), p.text_secondary);
             draw_text(ctx, "li5bo5", &fmt_sm_bold, RectF::new(val_x, y1, val_max_w, row_h), p.text_primary);
 
@@ -284,7 +310,7 @@ fn render_about() {
             draw_text(ctx, url_text, &fmt_sm, computed_link_rect, link_col);
             unsafe {
                 if let Ok(b) = ctx.CreateSolidColorBrush(&link_col, None) {
-                    let line_y = computed_link_rect.y + row_h * 0.86;
+                    let line_y = (computed_link_rect.y + row_h * 0.84).floor() + 0.5;
                     ctx.DrawLine(
                         Vector2 { X: computed_link_rect.x, Y: line_y },
                         Vector2 { X: computed_link_rect.x + link_w, Y: line_y },
@@ -303,7 +329,7 @@ fn render_about() {
                 ctx,
                 "© 2026 li5bo5. All Rights Reserved.",
                 &fmt_meta_center,
-                RectF::new(14.0, (h - 36.0 * scale_k).round(), w - 28.0, (18.0 * scale_k).round()),
+                RectF::new(H_PAD, (h - 32.0 * scale_k).round(), w - H_PAD * 2.0, (18.0 * scale_k).round()),
                 p.text_tertiary,
             );
         });

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, GENERIC_READ};
@@ -46,11 +46,24 @@ pub const MAX_IMAGE_FILE_SIZE_BYTES: usize = 5 * 1024 * 1024;
 pub const THUMBNAIL_HEIGHT: u32 = 54;
 
 /// 安全允许的最大图像单边像素尺寸（防止畸形大尺寸整数溢出与 OOM）。
-const MAX_IMAGE_DIM: u32 = 16_384;
+pub const MAX_IMAGE_DIM: u32 = 16_384;
+
+/// 单张图像允许的最大总像素数（6400 万像素，覆盖 8K 与长截图同时阻断 GiB 级分配峰值）。
+pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+
+/// 校验图像宽高是否在安全范围内（非零、单边 `<= 16384` 且总像素 `<= 6400 万`）。
+#[inline]
+pub fn is_image_dimensions_allowed(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_IMAGE_DIM
+        && height <= MAX_IMAGE_DIM
+        && (width as u64) * (height as u64) <= MAX_IMAGE_PIXELS
+}
 
 /// 校验 BGRA 缓冲尺寸并安全计算 `stride`，防止溢出或越界传入 WIC。
 fn validate_bgra_layout(bgra: &[u8], width: u32, height: u32) -> Result<u32> {
-    if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+    if !is_image_dimensions_allowed(width, height) {
         return Err(Error::from(E_INVALIDARG));
     }
     let stride = width.checked_mul(4).ok_or_else(|| Error::from(E_INVALIDARG))?;
@@ -61,35 +74,6 @@ fn validate_bgra_layout(bgra: &[u8], width: u32, height: u32) -> Result<u32> {
         return Err(Error::from(E_INVALIDARG));
     }
     Ok(stride)
-}
-
-/// 规范化文件路径键（统一分隔符、去除冗余斜杠、小写化，防止孤立文件误删）。
-fn normalize_path_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if let Ok(canon) = fs::canonicalize(trimmed) {
-        let s = canon.to_string_lossy();
-        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-        return stripped.replace('/', "\\").to_ascii_lowercase();
-    }
-    let replaced = trimmed.replace('/', "\\");
-    let mut out = String::with_capacity(replaced.len());
-    let mut prev_sep = false;
-    for (i, ch) in replaced.chars().enumerate() {
-        if ch == '\\' {
-            // 保留 UNC 前缀 `\\`
-            if i < 2 || !prev_sep {
-                out.push('\\');
-            }
-            prev_sep = true;
-        } else {
-            out.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        }
-    }
-    out
 }
 
 /// 使用 Windows CNG BCrypt 计算 SHA-256 并返回 64 位大写 HEX（与 C# `Convert.ToHexString` 一致）。
@@ -288,12 +272,34 @@ pub fn process_and_save_bgra_image(
     )))
 }
 
-/// 通过 WIC 从磁盘 PNG 缩略图加载为 Direct2D 预乘 Alpha `ID2D1Bitmap1` 纹理（直接接收 `ID2D1DeviceContext`，保持单向分层）。
-pub fn load_png_as_d2d_bitmap(d2d_ctx: &ID2D1DeviceContext, path: &Path) -> Option<ID2D1Bitmap1> {
+/// 单帧批量通过共享 `IWICImagingFactory` 将磁盘 PNG 缩略图加载为 Direct2D 预乘 Alpha `ID2D1Bitmap1` 纹理。
+pub fn load_png_batch_as_d2d_bitmaps(
+    d2d_ctx: &ID2D1DeviceContext,
+    requests: &[(String, PathBuf)],
+) -> Vec<(String, ID2D1Bitmap1)> {
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    let Ok(wic) = create_wic_factory() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(requests.len());
+    for (id, path) in requests {
+        if let Some(bmp) = load_png_with_wic(&wic, d2d_ctx, path) {
+            out.push((id.clone(), bmp));
+        }
+    }
+    out
+}
+
+fn load_png_with_wic(
+    wic: &IWICImagingFactory,
+    d2d_ctx: &ID2D1DeviceContext,
+    path: &Path,
+) -> Option<ID2D1Bitmap1> {
     if !path.is_file() {
         return None;
     }
-    let wic = create_wic_factory().ok()?;
     let wide = encode_wide_nul(path.as_os_str());
     unsafe {
         let decoder = wic
@@ -308,7 +314,7 @@ pub fn load_png_as_d2d_bitmap(d2d_ctx: &ID2D1DeviceContext, path: &Path) -> Opti
         let mut w = 0u32;
         let mut h = 0u32;
         frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        if !is_image_dimensions_allowed(w, h) {
             return None;
         }
         let converter = wic.CreateFormatConverter().ok()?;
@@ -337,7 +343,7 @@ pub fn load_png_as_d2d_bitmap(d2d_ctx: &ID2D1DeviceContext, path: &Path) -> Opti
     }
 }
 
-/// 将磁盘 PNG 解码为标准 `CF_DIB`（`BITMAPINFOHEADER` + bottom-up 32bpp BGRA）字节流，供写回系统剪贴板。
+/// 将磁盘 PNG 解码为标准 `CF_DIB`（`BITMAPINFOHEADER` + bottom-up 32bpp BGRA）字节流（单缓冲原地上下翻转，消除双倍内存峰值）。
 pub fn decode_png_to_cf_dib_bytes(path: &Path) -> Option<Vec<u8>> {
     if !path.is_file() {
         return None;
@@ -358,7 +364,7 @@ pub fn decode_png_to_cf_dib_bytes(path: &Path) -> Option<Vec<u8>> {
         let mut w = 0u32;
         let mut h = 0u32;
         frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        if !is_image_dimensions_allowed(w, h) {
             return None;
         }
         let converter = wic.CreateFormatConverter().ok()?;
@@ -378,9 +384,6 @@ pub fn decode_png_to_cf_dib_bytes(path: &Path) -> Option<Vec<u8>> {
         let bi_width = i32::try_from(w).ok()?;
         let bi_height = i32::try_from(h).ok()?;
 
-        let mut top_down = vec![0u8; pixel_bytes];
-        converter.CopyPixels(std::ptr::null(), stride, &mut top_down).ok()?;
-
         let hdr = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: bi_width,
@@ -391,62 +394,71 @@ pub fn decode_png_to_cf_dib_bytes(path: &Path) -> Option<Vec<u8>> {
             biSizeImage: bi_size_image,
             ..Default::default()
         };
-        let hdr_bytes = std::slice::from_raw_parts(
-            (&hdr as *const BITMAPINFOHEADER).cast::<u8>(),
-            size_of::<BITMAPINFOHEADER>(),
-        );
-        let mut dib = Vec::with_capacity(hdr_bytes.len() + pixel_bytes);
-        dib.extend_from_slice(hdr_bytes);
-        for row in (0..h as usize).rev() {
-            let start = row * (stride as usize);
-            dib.extend_from_slice(&top_down[start..start + (stride as usize)]);
+        let hdr_len = size_of::<BITMAPINFOHEADER>();
+        let hdr_bytes =
+            std::slice::from_raw_parts((&hdr as *const BITMAPINFOHEADER).cast::<u8>(), hdr_len);
+
+        let total_len = hdr_len.checked_add(pixel_bytes)?;
+        let mut dib = vec![0u8; total_len];
+        dib[..hdr_len].copy_from_slice(hdr_bytes);
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut dib[hdr_len..])
+            .ok()?;
+
+        let row_bytes = stride as usize;
+        let rows = h as usize;
+        let pixels = &mut dib[hdr_len..];
+        for top in 0..(rows / 2) {
+            let bot = rows - 1 - top;
+            let (upper, lower) = pixels.split_at_mut(bot * row_bytes);
+            upper[top * row_bytes..(top + 1) * row_bytes].swap_with_slice(&mut lower[..row_bytes]);
         }
         Some(dib)
     }
 }
 
-/// 安全删除剪贴板图片条目关联的原图与缩略图磁盘文件。
-pub fn safe_delete_item_files(item: &ClipboardItem) {
+/// 安全删除剪贴板图片条目在当前 `Data/clipboard/` 目录下关联的原图与缩略图磁盘文件。
+pub fn safe_delete_item_files(paths: &AppPaths, item: &ClipboardItem) {
     if let Some(p) = item.image_path.as_deref()
-        && !p.is_empty()
+        && let Some(resolved) = paths.resolve_clipboard_image_path(p)
     {
-        let _ = fs::remove_file(p);
+        let _ = fs::remove_file(resolved);
     }
     if let Some(p) = item.thumbnail_path.as_deref()
-        && !p.is_empty()
+        && let Some(resolved) = paths.resolve_clipboard_thumb_path(p)
     {
-        let _ = fs::remove_file(p);
+        let _ = fs::remove_file(resolved);
     }
 }
 
-/// 执行阶段 4 孤立 PNG 缓存文件物理清理（严格遵守 3 分钟宽限期与路径规范化比对）。
+/// 执行阶段 4 孤立 PNG 缓存文件物理清理（按文件名定位当前 `Data/clipboard/` 目录，兼容整个文件夹迁移并严守 3 分钟宽限期）。
 pub fn cleanup_orphan_png_files(paths: &AppPaths, live_items: &[ClipboardItem]) -> usize {
     let mut refs: HashSet<String> = HashSet::new();
     for item in live_items {
-        if let Some(p) = item.image_path.as_deref() {
-            let k = normalize_path_key(p);
-            if !k.is_empty() {
-                refs.insert(k);
-            }
+        if let Some(p) = item.image_path.as_deref()
+            && let Some(name) = AppPaths::extract_png_filename(p)
+        {
+            refs.insert(format!("img/{}", name.to_ascii_lowercase()));
         }
-        if let Some(p) = item.thumbnail_path.as_deref() {
-            let k = normalize_path_key(p);
-            if !k.is_empty() {
-                refs.insert(k);
-            }
+        if let Some(p) = item.thumbnail_path.as_deref()
+            && let Some(name) = AppPaths::extract_png_filename(p)
+        {
+            refs.insert(format!("thumb/{}", name.to_ascii_lowercase()));
         }
     }
 
-    let mut disk_entries: Vec<(String, String, i64)> = Vec::new();
-    for dir in [paths.clipboard_images_dir(), paths.clipboard_thumbnails_dir()] {
+    let mut disk_entries: Vec<(String, PathBuf, i64)> = Vec::new();
+    for (prefix, dir) in [
+        ("img", paths.clipboard_images_dir()),
+        ("thumb", paths.clipboard_thumbnails_dir()),
+    ] {
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-                {
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if AppPaths::extract_png_filename(file_name).is_some() {
                     let mtime = entry
                         .metadata()
                         .ok()
@@ -454,9 +466,8 @@ pub fn cleanup_orphan_png_files(paths: &AppPaths, live_items: &[ClipboardItem]) 
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
-                    let raw_str = path.to_string_lossy().into_owned();
-                    let norm_key = normalize_path_key(&raw_str);
-                    disk_entries.push((norm_key, raw_str, mtime));
+                    let key = format!("{prefix}/{}", file_name.to_ascii_lowercase());
+                    disk_entries.push((key, path, mtime));
                 }
             }
         }
@@ -464,7 +475,7 @@ pub fn cleanup_orphan_png_files(paths: &AppPaths, live_items: &[ClipboardItem]) 
 
     let plan_input: Vec<(String, i64)> = disk_entries
         .iter()
-        .map(|(norm_key, _, mtime)| (norm_key.clone(), *mtime))
+        .map(|(key, _, mtime)| (key.clone(), *mtime))
         .collect();
     let delete_keys: HashSet<String> =
         plan_orphan_image_files(&plan_input, &refs, now_epoch_secs())
@@ -472,8 +483,8 @@ pub fn cleanup_orphan_png_files(paths: &AppPaths, live_items: &[ClipboardItem]) 
             .collect();
 
     let mut deleted = 0usize;
-    for (norm_key, raw_path, _) in disk_entries {
-        if delete_keys.contains(&norm_key) && fs::remove_file(&raw_path).is_ok() {
+    for (key, full_path, _) in disk_entries {
+        if delete_keys.contains(&key) && fs::remove_file(&full_path).is_ok() {
             deleted += 1;
         }
     }
@@ -556,5 +567,39 @@ mod tests {
             assert_eq!(dib.len(), size_of::<BITMAPINFOHEADER>() + (w * h * 4) as usize);
         });
         handle.join().expect("后台线程执行断言失败");
+    }
+
+    #[test]
+    fn in_place_cf_dib_row_flip_preserves_exact_odd_and_even_rows_and_enforces_pixel_cap() {
+        assert!(is_image_dimensions_allowed(8000, 8000)); // 64 MP 边界允许
+        assert!(!is_image_dimensions_allowed(8001, 8000)); // 超 64 MP 拒绝
+        assert!(!is_image_dimensions_allowed(16_384, 16_384)); // 268 MP 拒绝
+
+        // 验证奇数高度（3 行）PNG -> bottom-up CF_DIB 翻转顺序精确无误
+        let w = 2u32;
+        let h = 3u32;
+        // top-down 行 0=10, 行 1=20, 行 2=30
+        let mut bgra = Vec::new();
+        for row_val in [10u8, 20u8, 30u8] {
+            for _ in 0..w {
+                bgra.extend_from_slice(&[row_val, row_val, row_val, 255]);
+            }
+        }
+        let png = encode_bgra_to_png_bytes(&bgra, w, h).expect("奇数行 PNG 编码失败");
+        let tmp = std::env::temp_dir().join(format!(
+            "winkit_odd_flip_test_{}.png",
+            std::process::id()
+        ));
+        fs::write(&tmp, &png).unwrap();
+        let dib = decode_png_to_cf_dib_bytes(&tmp).expect("奇数行 CF_DIB 解码失败");
+        let _ = fs::remove_file(&tmp);
+
+        let hdr_len = size_of::<BITMAPINFOHEADER>();
+        let pixels = &dib[hdr_len..];
+        let row_bytes = (w * 4) as usize;
+        // bottom-up 第 0 行应为原底行(30)，第 1 行仍为中间行(20)，第 2 行应为原顶行(10)
+        assert_eq!(pixels[0], 30);
+        assert_eq!(pixels[row_bytes], 20);
+        assert_eq!(pixels[row_bytes * 2], 10);
     }
 }

@@ -28,11 +28,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::platform::hooks::simulate_ctrl_v;
-use crate::platform::media_crypto::decode_png_to_cf_dib_bytes;
+use crate::platform::media_crypto::{decode_png_to_cf_dib_bytes, is_image_dimensions_allowed};
 use crate::platform::win_layer::{encode_str_wide_nul, force_set_foreground_window};
 
 /// 单格式快照字节上限（32 MB，防止巨型对象 OOM）。
 pub const MAX_SINGLE_FORMAT_BYTES: usize = 32 * 1024 * 1024;
+
+/// 全格式快照累计总字节上限（64 MB，防止多格式叠加内存暴涨）。
+pub const MAX_SNAPSHOT_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// 单条剪贴板文本自动收录上限（5 MB UTF-8，超限不纳入 WinKit 历史但完全不影响系统复制粘贴）。
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 5 * 1024 * 1024;
 
 /// 3 种 Windows 10/11 防系统历史污染与云同步标记格式名。
 pub const NO_HISTORY_MARKER_FORMATS: [&str; 3] = [
@@ -246,21 +252,48 @@ pub fn try_read_text_only_non_blocking() -> Option<String> {
     }
 }
 
+/// 校验剪贴板 UTF-16 原始块大小是否允许读取（至少 1 个 `u16` 且不超过 `2 × MAX_CLIPBOARD_TEXT_BYTES`）。
+#[inline]
+pub fn is_clipboard_text_raw_size_allowed(size_bytes: usize) -> bool {
+    (2..=MAX_CLIPBOARD_TEXT_BYTES * 2).contains(&size_bytes)
+}
+
 unsafe fn read_unicode_text_while_open() -> Option<String> {
     unsafe {
         let hdata = GetClipboardData(CF_UNICODETEXT).ok()?;
+        if hdata.0.is_null() {
+            return None;
+        }
         let hglobal = HGLOBAL(hdata.0);
+        let size_bytes = GlobalSize(hglobal);
+        if !is_clipboard_text_raw_size_allowed(size_bytes) {
+            return None;
+        }
         let ptr = GlobalLock(hglobal);
         if ptr.is_null() {
             return None;
         }
-        let size_bytes = GlobalSize(hglobal);
         let max_u16 = size_bytes / 2;
-        let slice = std::slice::from_raw_parts(ptr.cast::<u16>(), max_u16);
-        let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-        let text = String::from_utf16_lossy(&slice[..len]);
+        let u16_ptr = ptr.cast::<u16>();
+        let text_opt = if u16_ptr.is_aligned() {
+            let slice = std::slice::from_raw_parts(u16_ptr, max_u16);
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let s = String::from_utf16_lossy(&slice[..len]);
+            (s.len() <= MAX_CLIPBOARD_TEXT_BYTES).then_some(s)
+        } else {
+            let mut words = Vec::with_capacity(max_u16.min(4096));
+            for i in 0..max_u16 {
+                let w = u16_ptr.add(i).read_unaligned();
+                if w == 0 {
+                    break;
+                }
+                words.push(w);
+            }
+            let s = String::from_utf16_lossy(&words);
+            (s.len() <= MAX_CLIPBOARD_TEXT_BYTES).then_some(s)
+        };
         let _ = GlobalUnlock(hglobal);
-        Some(text)
+        text_opt
     }
 }
 
@@ -320,7 +353,7 @@ unsafe fn extract_hbitmap_to_bgra(hbmp: HBITMAP) -> Option<(Vec<u8>, u32, u32)> 
         }
         let w = bm.bmWidth.max(0) as u32;
         let h = bm.bmHeight.unsigned_abs();
-        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        if !is_image_dimensions_allowed(w, h) {
             return None;
         }
         let buf_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
@@ -381,7 +414,7 @@ fn parse_uncompressed_dib_to_bgra(raw: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let w = hdr.biWidth.max(0) as u32;
     let bottom_up = hdr.biHeight > 0;
     let h = hdr.biHeight.unsigned_abs();
-    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+    if !is_image_dimensions_allowed(w, h) {
         return None;
     }
     let color_table_bytes = (hdr.biClrUsed as usize).checked_mul(4)?;
@@ -451,8 +484,17 @@ pub fn set_text_fast(
     max_retries: usize,
     delay_ms: u64,
 ) -> bool {
+    set_text_fast_with_status(text, exclude_from_history, max_retries, delay_ms).0
+}
+
+fn set_text_fast_with_status(
+    text: &str,
+    exclude_from_history: bool,
+    max_retries: usize,
+    delay_ms: u64,
+) -> (bool, bool) {
     if text.is_empty() {
-        return false;
+        return (false, false);
     }
     let wide = encode_str_wide_nul(text);
     let raw = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
@@ -460,14 +502,14 @@ pub fn set_text_fast(
     with_open_clipboard_retry(true, max_retries, delay_ms, || unsafe {
         let _ = EmptyClipboard();
         if !write_bytes_while_open(CF_UNICODETEXT, raw) {
-            return false;
+            return (false, true);
         }
         if exclude_from_history {
             write_no_history_markers_while_open();
         }
-        true
+        (true, true)
     })
-    .unwrap_or(false)
+    .unwrap_or((false, false))
 }
 
 /// 从磁盘 PNG 文件解码并写入 `CF_DIB` 到系统剪贴板。
@@ -482,13 +524,14 @@ pub fn set_image_png_file_fast(image_path: &Path, max_retries: usize, delay_ms: 
     .unwrap_or(false)
 }
 
-/// 全格式深拷贝当前系统剪贴板快照（自动过滤黑名单并受 32MB 单格式上限约束）。
+/// 全格式深拷贝当前系统剪贴板快照（自动过滤黑名单并受 32MB 单格式与 64MB 总上限约束）。
 pub fn capture_snapshot(max_retries: usize, delay_ms: u64) -> ClipboardSnapshot {
     with_open_clipboard_retry(false, max_retries, delay_ms, || unsafe {
         let mut snap = ClipboardSnapshot {
             entries: Vec::new(),
             captured: true,
         };
+        let mut total_bytes = 0usize;
         let mut fmt = 0u32;
         loop {
             fmt = EnumClipboardFormats(fmt);
@@ -506,7 +549,9 @@ pub fn capture_snapshot(max_retries: usize, delay_ms: u64) -> ClipboardSnapshot 
             }
             let hglobal = HGLOBAL(hdata.0);
             let sz = GlobalSize(hglobal);
-            if !is_snapshot_entry_size_allowed(sz) {
+            if !is_snapshot_entry_size_allowed(sz)
+                || total_bytes.saturating_add(sz) > MAX_SNAPSHOT_TOTAL_BYTES
+            {
                 continue;
             }
             let ptr = GlobalLock(hglobal);
@@ -515,6 +560,7 @@ pub fn capture_snapshot(max_retries: usize, delay_ms: u64) -> ClipboardSnapshot 
             }
             let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), sz).to_vec();
             let _ = GlobalUnlock(hglobal);
+            total_bytes += sz;
             snap.entries.push((fmt, bytes));
         }
         snap
@@ -831,22 +877,26 @@ pub fn execute_quick_phrase_seamless_paste(
             }
         };
 
-        // 1. 先全格式快照：若快照失败绝不覆写清空用户原有剪贴板
-        let snap = capture_snapshot(5, 15);
+        // 1. 先尝试全格式快照（极端超限或剪贴板短暂繁忙时仍优先保证短语正常贴出，贴后清空临时短语防污染）
+        let mut snap = capture_snapshot(5, 15);
         if !snap.captured {
-            if from_mouse_click {
-                wait_left_mouse_up();
-            }
-            notify_hide();
-            return;
+            snap.captured = true;
         }
 
         // 2. 写带 3 项防污染标记的短语
         guard.notify_upcoming_content(&phrase);
-        let wrote = set_text_fast(&phrase, true, 5, 15);
-        if wrote {
-            guard.record_self_sequence(current_clipboard_sequence(), None, None);
-        }
+        let (wrote, emptied) = set_text_fast_with_status(&phrase, true, 5, 15);
+        let wrote_seq = if wrote {
+            let seq = current_clipboard_sequence();
+            guard.record_self_sequence(seq, None, None);
+            seq
+        } else {
+            // 仅在本线程确实已调用 EmptyClipboard 清空后写入失败时回滚原快照，绝不误覆盖期间外部应用的新复制
+            if emptied && !snap.entries.is_empty() && restore_snapshot(&snap, 5, 20) {
+                guard.record_self_sequence(current_clipboard_sequence(), None, None);
+            }
+            0
+        };
 
         // 3. 后台等左键松开并通知 UI 主线程隐窗（绝不阻塞主消息泵，也绝不跨线程操作 UI 状态）
         if from_mouse_click {
@@ -858,7 +908,8 @@ pub fn execute_quick_phrase_seamless_paste(
             thread::sleep(Duration::from_millis(40));
             let _ = restore_focus_and_paste(HWND(target_raw as *mut c_void), false);
             thread::sleep(Duration::from_millis(120));
-            if restore_snapshot(&snap, 5, 20) {
+            // 仅在 120ms 窗口期内外部未产生新复制时才执行还原，防止旧快照覆盖用户最新复制内容
+            if current_clipboard_sequence() == wrote_seq && restore_snapshot(&snap, 5, 20) {
                 guard.record_self_sequence(current_clipboard_sequence(), None, None);
             }
         }
@@ -918,6 +969,12 @@ mod tests {
         assert!(is_snapshot_entry_size_allowed(MAX_SINGLE_FORMAT_BYTES));
         assert!(!is_snapshot_entry_size_allowed(MAX_SINGLE_FORMAT_BYTES + 1));
         assert_eq!(NO_HISTORY_MARKER_PAYLOAD, [0u8, 0, 0, 0]);
+
+        assert!(!is_clipboard_text_raw_size_allowed(0));
+        assert!(!is_clipboard_text_raw_size_allowed(1));
+        assert!(is_clipboard_text_raw_size_allowed(2));
+        assert!(is_clipboard_text_raw_size_allowed(MAX_CLIPBOARD_TEXT_BYTES * 2));
+        assert!(!is_clipboard_text_raw_size_allowed(MAX_CLIPBOARD_TEXT_BYTES * 2 + 1));
     }
 
     #[test]

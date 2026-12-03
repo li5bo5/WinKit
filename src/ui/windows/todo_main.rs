@@ -12,12 +12,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetWindowRect, IDC_ARROW, IDC_SIZENWSE, KillTimer,
-    LoadCursorW, PostMessageW, RegisterWindowMessageW, SC_MINIMIZE, SIZE_MINIMIZED, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor,
-    SetTimer, SetWindowPos, ShowWindow, WINDOWPOS, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
-    WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterWindowMessageW, SC_MINIMIZE, SIZE_MINIMIZED,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SetCursor, SetTimer, SetWindowPos, ShowWindow, WINDOWPOS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -52,7 +52,7 @@ use crate::ui::widgets::{
 };
 use crate::ui::windows::todo_edit::{
     active_todo_edit_hwnd, close_todo_edit_dialog, is_todo_edit_open, open_todo_edit_dialog,
-    update_todo_edit_theme,
+    should_block_owner_input, update_todo_edit_theme,
 };
 use crate::ui::windows::todo_history::{refresh_todo_history_if_open, show_todo_history_window};
 use crate::ui::windows::window_shell::{
@@ -64,7 +64,6 @@ use crate::ui::windows::window_shell::{
 const TODO_CLASS: PCWSTR = w!("WinKit_TodoMainWindow_v3");
 const MIN_W: f32 = 200.0;
 const MIN_H: f32 = 200.0;
-const TITLE_H: f32 = 40.0;
 const BOTTOM_GRIP_H: f32 = 14.0;
 const TODO_DEBOUNCE_MS: u64 = 300;
 
@@ -141,6 +140,7 @@ struct TodoMainState {
     items: Vec<TodoItem>,
     cached_row_heights: Vec<f32>,
     row_heights_dirty: bool,
+    last_measured_width_dip: f32,
     scroll_offset: f32,
     hovered_titlebar: bool,
     hovered_row: Option<usize>,
@@ -246,6 +246,7 @@ pub fn init_todo_main_window(
 
     TODO_HWND_RAW.store(hwnd.0 as isize, Ordering::Relaxed);
     IS_VISIBLE_ATOM.store(true, Ordering::Release);
+    let gpu_title_h = gpu.content_metrics().title_bar_h;
     TODO_STATE.with(|cell| {
         *cell.borrow_mut() = Some(TodoMainState {
             hwnd,
@@ -265,13 +266,14 @@ pub fn init_todo_main_window(
             items,
             cached_row_heights: Vec::new(),
             row_heights_dirty: true,
+            last_measured_width_dip: w_dip,
             scroll_offset: 0.0,
             hovered_titlebar: false,
             hovered_row: None,
             hovered_bullet_btn: false,
             hovered_delete_btn: false,
             hovered_top_btn: None,
-            highlight_y: SpringTrack::new(TITLE_H, 24.0),
+            highlight_y: SpringTrack::new(gpu_title_h, 24.0),
             highlight_h: SpringTrack::new(34.0, 24.0),
             last_anim_tick: Instant::now(),
             anim_running: false,
@@ -538,18 +540,33 @@ pub fn open_todo_history() {
         return;
     };
 
-    let on_restore: Rc<dyn Fn(RecycleBinItem)> = Rc::new(|rec| {
-        restore_item_from_recycle_bin(rec);
+    let on_restore: Rc<dyn Fn(RecycleBinItem) -> bool> = Rc::new(|rec| {
+        restore_item_from_recycle_bin(rec)
     });
     show_todo_history_window(gpu, palette, recycle_store, retention_days, on_restore);
 }
 
-fn restore_item_from_recycle_bin(rec: RecycleBinItem) {
-    let post = TODO_STATE.with(|cell| {
+fn restore_item_from_recycle_bin(rec: RecycleBinItem) -> bool {
+    enum Prep {
+        Fault,
+        AlreadyPresent,
+        Inserted(Rc<DebouncedJsonLinesStorage<TodoItem>>, Vec<TodoItem>, bool),
+        Unavailable,
+    }
+    let rec_id = rec.id.clone();
+    let prep = TODO_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
-            return None;
+            return Prep::Unavailable;
         };
-        let st = guard.as_mut()?;
+        let Some(st) = guard.as_mut() else {
+            return Prep::Unavailable;
+        };
+        if st.todo_store.has_read_fault() {
+            return Prep::Fault;
+        }
+        if st.items.iter().any(|x| x.id == rec.id) {
+            return Prep::AlreadyPresent;
+        }
         let todo = TodoItem {
             id: rec.id,
             title: rec.title,
@@ -557,22 +574,46 @@ fn restore_item_from_recycle_bin(rec: RecycleBinItem) {
             order: 0,
             is_completed: false,
         };
-        let insert_idx = restore_todo_item(&mut st.items, todo)?;
+        let Some(insert_idx) = restore_todo_item(&mut st.items, todo) else {
+            return Prep::AlreadyPresent;
+        };
         st.row_heights_dirty = true;
         ensure_row_heights(st);
-        let vp = list_viewport(st.width_dip, st.height_dip);
+        let vp = list_viewport(st);
         let bottom_of_inserted: f32 = st.cached_row_heights.iter().take(insert_idx + 1).sum();
         if bottom_of_inserted > st.scroll_offset + vp.h {
             st.scroll_offset = (bottom_of_inserted - vp.h).max(0.0);
         }
         clamp_scroll(st);
-        Some((Rc::clone(&st.todo_store), st.items.clone(), st.is_visible))
+        Prep::Inserted(Rc::clone(&st.todo_store), st.items.clone(), st.is_visible)
     });
-    if let Some((store, items_snap, should_render)) = post {
-        let _ = store.save_sync(&items_snap);
-        record_step("Todo", "已从回收站还原待办至未完成区末尾");
-        if should_render {
-            render_todo();
+    match prep {
+        Prep::Fault => {
+            notify_storage_fault("todos.jsonl");
+            false
+        }
+        Prep::AlreadyPresent => true,
+        Prep::Unavailable => false,
+        Prep::Inserted(store, items_snap, should_render) => {
+            if store.save_sync(&items_snap).is_err() {
+                // 目标写盘失败时回滚内存插入，确保回收站原条目不被删除
+                TODO_STATE.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.items.retain(|it| it.id != rec_id);
+                        reindex_orders(&mut st.items);
+                        st.row_heights_dirty = true;
+                        clamp_scroll(st);
+                    }
+                });
+                return false;
+            }
+            record_step("Todo", "已从回收站还原待办至未完成区末尾");
+            if should_render {
+                render_todo();
+            }
+            true
         }
     }
 }
@@ -619,19 +660,20 @@ fn persist_layer_and_bounds_silent() {
     }
 }
 
-fn list_viewport(w_dip: f32, h_dip: f32) -> RectF {
+fn list_viewport(st: &TodoMainState) -> RectF {
+    let title_h = st.gpu.content_metrics().title_bar_h;
     RectF::new(
         0.0,
-        TITLE_H,
-        w_dip,
-        (h_dip - TITLE_H - BOTTOM_GRIP_H).max(30.0),
+        title_h,
+        st.width_dip,
+        (st.height_dip - title_h - BOTTOM_GRIP_H).max(30.0),
     )
 }
 
-fn top_button_rects(w_dip: f32) -> [RectF; 4] {
+fn top_button_rects(w_dip: f32, title_h: f32) -> [RectF; 4] {
     let btn_sz = 26.0;
     let gap = 2.0;
-    let y = (TITLE_H - btn_sz) * 0.5;
+    let y = ((title_h - btn_sz) * 0.5).round();
     let right_end = w_dip - H_PAD + 4.0;
     [
         RectF::new(right_end - btn_sz * 4.0 - gap * 3.0, y, btn_sz, btn_sz), // +
@@ -663,11 +705,12 @@ fn ensure_row_heights(st: &mut TodoMainState) {
             .clamp(lh, max_h);
         st.cached_row_heights.push((th + m.todo_row_pad_y).ceil());
     }
+    st.last_measured_width_dip = st.width_dip;
     st.row_heights_dirty = false;
 }
 
 fn hit_test_todo_row(st: &mut TodoMainState, mx: f32, my: f32) -> (Option<usize>, bool, bool) {
-    let vp = list_viewport(st.width_dip, st.height_dip);
+    let vp = list_viewport(st);
     if !vp.contains(mx, my) {
         return (None, false, false);
     }
@@ -685,7 +728,7 @@ fn hit_test_todo_row(st: &mut TodoMainState, mx: f32, my: f32) -> (Option<usize>
 }
 
 fn max_scroll_offset(st: &mut TodoMainState) -> f32 {
-    let vp = list_viewport(st.width_dip, st.height_dip);
+    let vp = list_viewport(st);
     ensure_row_heights(st);
     let total: f32 = st.cached_row_heights.iter().sum();
     (total - vp.h).max(0.0)
@@ -709,7 +752,7 @@ fn mark_anim_timer_needed(st: &mut TodoMainState) -> bool {
 
 /// 同步重算拖拽浮层位置与同分区目标插槽（同时供 `WM_MOUSEMOVE` 与 `TIMER_DRAG_SCROLL` 滚屏调用）。
 fn recompute_drag_target(st: &mut TodoMainState) {
-    let vp = list_viewport(st.width_dip, st.height_dip);
+    let vp = list_viewport(st);
     let max_s = max_scroll_offset(st);
     let uncompleted_end = uncompleted_end_index(&st.items);
     let total_len = st.items.len();
@@ -762,9 +805,10 @@ fn render_todo() {
             return;
         }
         ensure_row_heights(st);
+        let title_h = st.gpu.content_metrics().title_bar_h;
         let content_h: f32 = st.cached_row_heights.iter().sum();
-        let vp = list_viewport(st.width_dip, st.height_dip);
-        let top_btns = top_button_rects(st.width_dip);
+        let vp = list_viewport(st);
+        let top_btns = top_button_rects(st.width_dip, title_h);
 
         let Some(surf) = st.surface.as_mut() else {
             return;
@@ -784,12 +828,12 @@ fn render_todo() {
             draw_window_shell(ctx, w, h, p, st.layer.is_pinned());
 
             // 顶栏标题
-            let fmt_title = gpu.fmt_content_title();
+            let fmt_title = gpu.fmt_title();
             draw_text(
                 ctx,
                 "待办清单",
                 &fmt_title,
-                RectF::new(H_PAD, 0.0, (w - H_PAD * 2.0 - 108.0).max(60.0), TITLE_H),
+                RectF::new(H_PAD, 0.0, (w - H_PAD * 2.0 - 108.0).max(60.0), title_h),
                 p.text_primary,
             );
 
@@ -849,7 +893,7 @@ fn render_todo() {
             }
 
             if st.items.is_empty() {
-                let fmt_empty = gpu.fmt_content_meta_center();
+                let fmt_empty = gpu.fmt_meta_center();
                 draw_text(
                     ctx,
                     "暂无待办",
@@ -1060,47 +1104,66 @@ fn toggle_todo_completed_at(index: usize) {
 }
 
 fn delete_todo_at(index: usize) {
+    let peek = TODO_STATE.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return None;
+        };
+        let st = guard.as_ref()?;
+        let target = st.items.get(index)?.clone();
+        Some((
+            target,
+            st.todo_store.has_read_fault(),
+            Rc::clone(&st.recycle_store),
+            st.settings.recycle_bin_retention_days,
+        ))
+    });
+    let Some((target, todo_fault, recycle_store, retention_days)) = peek else {
+        return;
+    };
+    if todo_fault {
+        notify_storage_fault("todos.jsonl");
+        return;
+    }
+
+    // 先将待删条目持久化至回收站，确认未熔断且落盘成功后再从待办移除，彻底杜绝双边丢失
+    let mut rec_items = recycle_store.load().items;
+    if recycle_store.has_read_fault() {
+        notify_storage_fault("recycle_bin.jsonl");
+        return;
+    }
+    prune_expired_recycle_bin(&mut rec_items, now_epoch_secs(), retention_days);
+    if !rec_items.iter().any(|it| it.id == target.id) {
+        rec_items.insert(
+            0,
+            RecycleBinItem {
+                id: target.id.clone(),
+                title: target.title,
+                created_at: target.created_at,
+                deleted_at: now_iso8601_local(),
+            },
+        );
+    }
+    if recycle_store.save(&rec_items).is_err() {
+        return;
+    }
+
     let post = TODO_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
             return None;
         };
         let st = guard.as_mut()?;
-        if index >= st.items.len() {
-            return None;
-        }
-        let removed = st.items.remove(index);
+        let pos = st.items.iter().position(|it| it.id == target.id)?;
+        st.items.remove(pos);
         reindex_orders(&mut st.items);
         st.row_heights_dirty = true;
         st.hovered_row = None;
         st.hovered_bullet_btn = false;
         st.hovered_delete_btn = false;
         clamp_scroll(st);
-        Some((
-            removed,
-            Rc::clone(&st.todo_store),
-            st.items.clone(),
-            Rc::clone(&st.recycle_store),
-            st.settings.recycle_bin_retention_days,
-        ))
+        Some((Rc::clone(&st.todo_store), st.items.clone()))
     });
-    if let Some((removed, todo_store, items_snap, recycle_store, retention_days)) = post {
-        // 借用外执行同步落盘与回收站写入，杜绝持 RefCell 借用期间触发阻塞 IO
+    if let Some((todo_store, items_snap)) = post {
         let _ = todo_store.save_sync(&items_snap);
-        let mut rec_items = recycle_store.load().items;
-        if recycle_store.has_read_fault() {
-            notify_storage_fault("recycle_bin.jsonl");
-        }
-        prune_expired_recycle_bin(&mut rec_items, now_epoch_secs(), retention_days);
-        rec_items.insert(
-            0,
-            RecycleBinItem {
-                id: removed.id,
-                title: removed.title,
-                created_at: removed.created_at,
-                deleted_at: now_iso8601_local(),
-            },
-        );
-        let _ = recycle_store.save(&rec_items);
         record_step("Todo", "已删除待办并移入回收站");
         render_todo();
         refresh_todo_history_if_open(None);
@@ -1120,20 +1183,29 @@ fn delete_todo_by_id(todo_id: &str) {
 
 fn open_editor_for(todo_id: Option<String>) {
     let init = TODO_STATE.with(|cell| {
-        cell.try_borrow().ok().and_then(|g| {
-            let st = g.as_ref()?;
-            let existing = todo_id
-                .as_deref()
-                .and_then(|id| st.items.iter().find(|it| it.id == id).map(|it| it.title.clone()));
-            if todo_id.is_some() && existing.is_none() {
-                return None;
-            }
-            Some((st.hwnd, st.layer.is_pinned(), Rc::clone(&st.gpu), st.palette, existing))
-        })
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        let existing = todo_id
+            .as_deref()
+            .and_then(|id| st.items.iter().find(|it| it.id == id).map(|it| it.title.clone()));
+        if todo_id.is_some() && existing.is_none() {
+            return None;
+        }
+        // 打开编辑弹窗前清空底层悬停与拖拽态并归静重绘，避免弹窗下方残留高亮
+        st.hovered_titlebar = false;
+        st.hovered_row = None;
+        st.hovered_bullet_btn = false;
+        st.hovered_delete_btn = false;
+        st.hovered_top_btn = None;
+        st.drag = None;
+        Some((st.hwnd, st.layer.is_pinned(), Rc::clone(&st.gpu), st.palette, existing))
     });
     let Some((hwnd, pinned, gpu, palette, existing)) = init else {
         return;
     };
+    render_todo();
 
     open_todo_edit_dialog(
         hwnd,
@@ -1170,7 +1242,7 @@ fn open_editor_for(todo_id: Option<String>) {
                             st.row_heights_dirty = true;
                             st.todo_store.queue_save(st.items.clone(), TODO_DEBOUNCE_MS);
                             ensure_row_heights(st);
-                            let vp = list_viewport(st.width_dip, st.height_dip);
+                            let vp = list_viewport(st);
                             let bottom_of_new: f32 =
                                 st.cached_row_heights.iter().take(insert_idx + 1).sum();
                             if bottom_of_new > st.scroll_offset + vp.h {
@@ -1243,6 +1315,10 @@ unsafe extern "system" fn todo_wnd_proc(
     }
 
     match msg {
+        WM_CLOSE => {
+            hide_todo_main_outside_borrow();
+            LRESULT(0)
+        }
         // 2. Win+D 四重免疫防隐藏/最小化拦截（100% 零 RefCell 借用 + IS_VISIBLE_ATOM 防复活隐藏窗）
         WM_SYSCOMMAND => {
             if (wparam.0 & 0xFFF0) == SC_MINIMIZE as usize {
@@ -1325,7 +1401,8 @@ unsafe extern "system" fn todo_wnd_proc(
                     if !st.layer.is_pass_through() || !st.is_visible {
                         return None;
                     }
-                    let in_band = is_cursor_in_header_band(hwnd, TITLE_H, st.dpi as f32 / 96.0);
+                    let title_h = st.gpu.content_metrics().title_bar_h;
+                    let in_band = is_cursor_in_header_band(hwnd, title_h, st.dpi as f32 / 96.0);
                     if st.header_lifted != in_band {
                         st.header_lifted = in_band;
                         return Some((st.layer, in_band));
@@ -1380,7 +1457,7 @@ unsafe extern "system" fn todo_wnd_proc(
                     else {
                         return false;
                     };
-                    let vp = list_viewport(st.width_dip, st.height_dip);
+                    let vp = list_viewport(st);
                     let step = compute_drag_scroll_step(last_y - vp.y, vp.h);
                     if step.abs() > 0.1 {
                         let before = st.scroll_offset;
@@ -1401,7 +1478,17 @@ unsafe extern "system" fn todo_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MOUSEACTIVATE => {
+            // 编辑弹窗存活或双击关闭后的短抑制窗内，不抢焦且不触发系统报错音
+            if should_block_owner_input() {
+                return LRESULT(MA_NOACTIVATE as isize);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_MOUSEWHEEL => {
+            if should_block_owner_input() {
+                return LRESULT(0);
+            }
             let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
             TODO_STATE.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut()
@@ -1415,6 +1502,9 @@ unsafe extern "system" fn todo_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if should_block_owner_input() {
+                return LRESULT(0);
+            }
             track_mouse_leave(hwnd);
 
             let mut resize_plan: Option<(i32, i32)> = None;
@@ -1434,7 +1524,7 @@ unsafe extern "system" fn todo_wnd_proc(
 
                 if let Some((nw, nh, pw, ph)) = st.resize.compute_clamped(hwnd, st.dpi, MIN_W, MIN_H)
                 {
-                    if (st.width_dip - nw).abs() > 0.25 {
+                    if (nw - st.last_measured_width_dip).abs() >= 2.0 {
                         st.row_heights_dirty = true;
                     }
                     st.width_dip = nw;
@@ -1471,9 +1561,10 @@ unsafe extern "system" fn todo_wnd_proc(
                 let grip = RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0);
                 cursor_resize = !st.layer.is_pinned() && grip.contains(mx, my);
 
+                let title_h = st.gpu.content_metrics().title_bar_h;
                 let new_titlebar =
-                    (0.0..=st.width_dip).contains(&mx) && (0.0..=TITLE_H).contains(&my);
-                let top_btns = top_button_rects(st.width_dip);
+                    (0.0..=st.width_dip).contains(&mx) && (0.0..=title_h).contains(&my);
+                let top_btns = top_button_rects(st.width_dip, title_h);
                 let top_kinds = [
                     TodoTopBtn::Add,
                     TodoTopBtn::Pin,
@@ -1492,7 +1583,7 @@ unsafe extern "system" fn todo_wnd_proc(
 
                 let (new_row, new_bullet_btn, new_del_btn) = hit_test_todo_row(st, mx, my);
                 if let Some(row_idx) = new_row {
-                    let vp = list_viewport(st.width_dip, st.height_dip);
+                    let vp = list_viewport(st);
                     let mut y = vp.y - st.scroll_offset;
                     for &h_prev in st.cached_row_heights.iter().take(row_idx) {
                         y += h_prev;
@@ -1574,6 +1665,9 @@ unsafe extern "system" fn todo_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            if should_block_owner_input() {
+                return LRESULT(0);
+            }
             enum Action {
                 None,
                 NewTodo,
@@ -1597,7 +1691,8 @@ unsafe extern "system" fn todo_wnd_proc(
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
 
-                let top_btns = top_button_rects(st.width_dip);
+                let title_h = st.gpu.content_metrics().title_bar_h;
+                let top_btns = top_button_rects(st.width_dip, title_h);
                 let top_kinds = [
                     TodoTopBtn::Add,
                     TodoTopBtn::Pin,
@@ -1649,7 +1744,7 @@ unsafe extern "system" fn todo_wnd_proc(
                         return Action::Delete(row);
                     }
                     if let Some(&ih) = st.cached_row_heights.get(row) {
-                        let vp = list_viewport(st.width_dip, st.height_dip);
+                        let vp = list_viewport(st);
                         let row_top = vp.y - st.scroll_offset
                             + st.cached_row_heights.iter().take(row).sum::<f32>();
                         let grab_offset = (my - row_top).clamp(0.0, ih);
@@ -1667,7 +1762,7 @@ unsafe extern "system" fn todo_wnd_proc(
                     }
                 }
 
-                if my <= TITLE_H {
+                if my <= title_h {
                     return Action::DragWindow;
                 }
                 Action::None
@@ -1710,7 +1805,7 @@ unsafe extern "system" fn todo_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            if PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed) {
+            if PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed) || should_block_owner_input() {
                 return LRESULT(0);
             }
             enum DblAct {
@@ -1731,7 +1826,7 @@ unsafe extern "system" fn todo_wnd_proc(
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
 
-                let vp = list_viewport(st.width_dip, st.height_dip);
+                let vp = list_viewport(st);
                 if !vp.contains(mx, my) {
                     return DblAct::None;
                 }
@@ -1756,6 +1851,9 @@ unsafe extern "system" fn todo_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if should_block_owner_input() {
+                return LRESULT(0);
+            }
             let (was_resizing, had_active_drag) = TODO_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
                     return (false, false);
@@ -1764,6 +1862,9 @@ unsafe extern "system" fn todo_wnd_proc(
                     return (false, false);
                 };
                 let was_r = st.resize.finish();
+                if was_r {
+                    st.row_heights_dirty = true;
+                }
                 let mut active_drag = false;
                 if let Some(d) = st.drag.take()
                     && d.drag_active
@@ -1804,6 +1905,9 @@ unsafe extern "system" fn todo_wnd_proc(
                     return false;
                 };
                 let was_r = st.resize.finish();
+                if was_r {
+                    st.row_heights_dirty = true;
+                }
                 let was_d = st.drag.take().is_some_and(|d| d.drag_active);
                 was_r || was_d
             });

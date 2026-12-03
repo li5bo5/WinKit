@@ -56,6 +56,16 @@ impl RectF {
     }
 
     #[inline]
+    pub fn inset(&self, dx: f32, dy: f32) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            w: (self.w - dx * 2.0).max(0.0),
+            h: (self.h - dy * 2.0).max(0.0),
+        }
+    }
+
+    #[inline]
     pub fn to_d2d(&self) -> D2D_RECT_F {
         D2D_RECT_F {
             left: self.x,
@@ -183,7 +193,7 @@ pub fn draw_icon_btn_bg(
     }
 }
 
-/// 绘制标准 / 品牌主色胶囊按钮（`PillButton`，圆角 `6 DIP`）。
+/// 绘制标准 / 品牌主色胶囊按钮（`PillButton`，圆角 `6 DIP`，`0.5` 内缩锐利描边）。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_pill_button(
     ctx: &ID2D1DeviceContext,
@@ -195,8 +205,38 @@ pub fn draw_pill_button(
     disabled: bool,
     palette: &ThemePalette,
 ) {
+    draw_pill_button_styled(ctx, gpu, rect, label, primary, false, hovered, disabled, palette);
+}
+
+/// 绘制带克制悬停警示反馈的次级胶囊按钮（静止态柔和统一，悬停态微红描边与文字防误触）。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_danger_pill_button(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpu,
+    rect: RectF,
+    label: &str,
+    hovered: bool,
+    disabled: bool,
+    palette: &ThemePalette,
+) {
+    draw_pill_button_styled(ctx, gpu, rect, label, false, true, hovered, disabled, palette);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_button_styled(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpu,
+    rect: RectF,
+    label: &str,
+    primary: bool,
+    danger_hover_accent: bool,
+    hovered: bool,
+    disabled: bool,
+    palette: &ThemePalette,
+) {
+    let eff_hover = hovered && !disabled;
     let (bg, fg, border) = if primary {
-        let mut b = if hovered {
+        let mut b = if eff_hover {
             palette.brand_hover
         } else {
             palette.brand
@@ -209,56 +249,77 @@ pub fn draw_pill_button(
             text_col.a = 0.65;
         }
         (b, text_col, None)
+    } else if danger_hover_accent && eff_hover {
+        (palette.danger_soft_bg, palette.error_text, Some(palette.danger_border))
     } else {
-        let bg = if hovered {
-            palette.btn_hover
+        let mut bg = if eff_hover {
+            palette.control_hover_bg
         } else {
-            palette.card_bg
+            palette.control_bg
+        };
+        let mut bd = if eff_hover {
+            palette.control_hover_border
+        } else {
+            palette.control_border
         };
         let mut fg = palette.text_primary;
         if disabled {
+            bg.a *= 0.55;
+            bd.a *= 0.55;
             fg.a *= 0.45;
         }
-        (bg, fg, Some(palette.card_border))
+        (bg, fg, Some(bd))
     };
 
+    let stroke_rc = rect.inset(0.5, 0.5);
     unsafe {
-        let rr = D2D1_ROUNDED_RECT {
+        let fill_rr = D2D1_ROUNDED_RECT {
             rect: rect.to_d2d(),
             radiusX: RADIUS_CONTROL,
             radiusY: RADIUS_CONTROL,
         };
         if let Ok(brush) = ctx.CreateSolidColorBrush(&bg, None) {
-            ctx.FillRoundedRectangle(&rr, &brush);
+            ctx.FillRoundedRectangle(&fill_rr, &brush);
         }
         if let Some(bc) = border
             && let Ok(brush) = ctx.CreateSolidColorBrush(&bc, None)
         {
-            ctx.DrawRoundedRectangle(&rr, &brush, 1.0, None);
+            let stroke_rr = D2D1_ROUNDED_RECT {
+                rect: stroke_rc.to_d2d(),
+                radiusX: (RADIUS_CONTROL - 0.5).max(1.0),
+                radiusY: (RADIUS_CONTROL - 0.5).max(1.0),
+            };
+            ctx.DrawRoundedRectangle(&stroke_rr, &brush, 1.0, None);
         }
     }
     let fmt_btn = gpu.fmt_btn();
     draw_text(ctx, label, &fmt_btn, rect, fg);
 }
 
-/// 绘制偏好设置卡片容器（`8 DIP` 圆角）。
+/// 绘制偏好设置卡片容器（`8 DIP` 圆角，`0.5` 内缩锐利描边）。
 pub fn draw_card(ctx: &ID2D1DeviceContext, rect: RectF, palette: &ThemePalette) {
+    let stroke_rc = rect.inset(0.5, 0.5);
     unsafe {
-        let rr = D2D1_ROUNDED_RECT {
+        let fill_rr = D2D1_ROUNDED_RECT {
             rect: rect.to_d2d(),
             radiusX: RADIUS_CARD,
             radiusY: RADIUS_CARD,
         };
         if let Ok(bg) = ctx.CreateSolidColorBrush(&palette.card_bg, None) {
-            ctx.FillRoundedRectangle(&rr, &bg);
+            ctx.FillRoundedRectangle(&fill_rr, &bg);
         }
         if let Ok(bd) = ctx.CreateSolidColorBrush(&palette.card_border, None) {
-            ctx.DrawRoundedRectangle(&rr, &bd, 1.0, None);
+            let stroke_rr = D2D1_ROUNDED_RECT {
+                rect: stroke_rc.to_d2d(),
+                radiusX: (RADIUS_CARD - 0.5).max(1.0),
+                radiusY: (RADIUS_CARD - 0.5).max(1.0),
+            };
+            ctx.DrawRoundedRectangle(&stroke_rr, &bd, 1.0, None);
         }
     }
 }
 
-/// 绘制自定义复选/拨动开关（用于偏好设置）。
+/// 绘制自定义复选框（用于偏好设置，锐利描边与光学居中对钩）。
 pub fn draw_checkbox(
     ctx: &ID2D1DeviceContext,
     gpu: &SharedGpu,
@@ -269,16 +330,13 @@ pub fn draw_checkbox(
 ) {
     let box_sz = 16.0;
     let bx = rect.x;
-    let by = rect.y + (rect.h - box_sz) * 0.5;
-    let rr = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: bx,
-            top: by,
-            right: bx + box_sz,
-            bottom: by + box_sz,
-        },
-        radiusX: 4.0,
-        radiusY: 4.0,
+    let by = (rect.y + (rect.h - box_sz) * 0.5).round();
+    let box_rc = RectF::new(bx, by, box_sz, box_sz);
+    let stroke_rc = box_rc.inset(0.5, 0.5);
+    let fill_rr = D2D1_ROUNDED_RECT {
+        rect: box_rc.to_d2d(),
+        radiusX: 4.5,
+        radiusY: 4.5,
     };
     unsafe {
         if checked {
@@ -288,41 +346,51 @@ pub fn draw_checkbox(
                 palette.brand
             };
             if let Ok(brush) = ctx.CreateSolidColorBrush(&bg, None) {
-                ctx.FillRoundedRectangle(&rr, &brush);
+                ctx.FillRoundedRectangle(&fill_rr, &brush);
             }
             if let Ok(check) = ctx.CreateSolidColorBrush(&palette.text_on_brand, None) {
                 ctx.DrawLine(
-                    Vector2 { X: bx + 3.6, Y: by + 8.3 },
-                    Vector2 { X: bx + 6.8, Y: by + 11.4 },
+                    Vector2 { X: bx + 3.8, Y: by + 8.2 },
+                    Vector2 { X: bx + 6.7, Y: by + 11.2 },
                     &check,
-                    1.6,
+                    1.65,
                     &gpu.round_stroke,
                 );
                 ctx.DrawLine(
-                    Vector2 { X: bx + 6.8, Y: by + 11.4 },
-                    Vector2 { X: bx + 12.4, Y: by + 4.8 },
+                    Vector2 { X: bx + 6.7, Y: by + 11.2 },
+                    Vector2 { X: bx + 12.2, Y: by + 5.0 },
                     &check,
-                    1.6,
+                    1.65,
                     &gpu.round_stroke,
                 );
             }
         } else {
             let bg = if hovered {
-                palette.btn_hover
+                palette.control_hover_bg
             } else {
-                palette.input_bg
+                palette.control_bg
+            };
+            let bd_col = if hovered {
+                palette.control_hover_border
+            } else {
+                palette.control_border
             };
             if let Ok(brush) = ctx.CreateSolidColorBrush(&bg, None) {
-                ctx.FillRoundedRectangle(&rr, &brush);
+                ctx.FillRoundedRectangle(&fill_rr, &brush);
             }
-            if let Ok(bd) = ctx.CreateSolidColorBrush(&palette.input_border, None) {
-                ctx.DrawRoundedRectangle(&rr, &bd, 1.0, None);
+            if let Ok(bd) = ctx.CreateSolidColorBrush(&bd_col, None) {
+                let stroke_rr = D2D1_ROUNDED_RECT {
+                    rect: stroke_rc.to_d2d(),
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                ctx.DrawRoundedRectangle(&stroke_rr, &bd, 1.0, None);
             }
         }
     }
 }
 
-/// 绘制下拉选择器与热键捕获框外框（`6 DIP` 圆角）。
+/// 绘制下拉选择器、热键捕获框与文本输入框外框（`6 DIP` 圆角，`0.5` 内缩锐利描边）。
 pub fn draw_input_frame(
     ctx: &ID2D1DeviceContext,
     rect: RectF,
@@ -330,27 +398,51 @@ pub fn draw_input_frame(
     hovered: bool,
     palette: &ThemePalette,
 ) {
-    let rr = D2D1_ROUNDED_RECT {
-        rect: rect.to_d2d(),
-        radiusX: RADIUS_CONTROL,
-        radiusY: RADIUS_CONTROL,
-    };
+    draw_input_frame_tinted(ctx, rect, focused, hovered, false, palette);
+}
+
+/// 带可选柔和聚焦底色的输入框/热键框外框（`focus_tint = true` 供热键录入态凸显激活反馈）。
+pub fn draw_input_frame_tinted(
+    ctx: &ID2D1DeviceContext,
+    rect: RectF,
+    focused: bool,
+    hovered: bool,
+    focus_tint: bool,
+    palette: &ThemePalette,
+) {
+    let stroke_w = if focused { 1.25 } else { 1.0 };
+    let inset = stroke_w * 0.5;
+    let stroke_rc = rect.inset(inset, inset);
     unsafe {
-        let bg = if hovered && !focused {
-            palette.btn_hover
+        let bg = if focused && focus_tint {
+            palette.focus_fill
+        } else if hovered && !focused {
+            palette.control_hover_bg
         } else {
             palette.input_bg
         };
+        let fill_rr = D2D1_ROUNDED_RECT {
+            rect: rect.to_d2d(),
+            radiusX: RADIUS_CONTROL,
+            radiusY: RADIUS_CONTROL,
+        };
         if let Ok(b) = ctx.CreateSolidColorBrush(&bg, None) {
-            ctx.FillRoundedRectangle(&rr, &b);
+            ctx.FillRoundedRectangle(&fill_rr, &b);
         }
         let bd = if focused {
             palette.input_focus_border
+        } else if hovered {
+            palette.control_hover_border
         } else {
             palette.input_border
         };
         if let Ok(b) = ctx.CreateSolidColorBrush(&bd, None) {
-            ctx.DrawRoundedRectangle(&rr, &b, 1.0, None);
+            let stroke_rr = D2D1_ROUNDED_RECT {
+                rect: stroke_rc.to_d2d(),
+                radiusX: (RADIUS_CONTROL - inset).max(1.0),
+                radiusY: (RADIUS_CONTROL - inset).max(1.0),
+            };
+            ctx.DrawRoundedRectangle(&stroke_rr, &b, stroke_w, None);
         }
     }
 }
@@ -362,13 +454,31 @@ pub fn draw_hairline_separator(
     width_dip: f32,
     palette: &ThemePalette,
 ) {
+    draw_hairline_separator_inset(
+        ctx,
+        y,
+        H_PAD,
+        (width_dip - H_PAD).max(H_PAD + 10.0),
+        palette,
+    );
+}
+
+/// 绘制自定义左右端点的极简 1px 水平分割线（半像素对齐防发虚）。
+pub fn draw_hairline_separator_inset(
+    ctx: &ID2D1DeviceContext,
+    y: f32,
+    left: f32,
+    right: f32,
+    palette: &ThemePalette,
+) {
+    let aligned_y = y.floor() + 0.5;
     unsafe {
         if let Ok(brush) = ctx.CreateSolidColorBrush(&palette.separator, None) {
             ctx.DrawLine(
-                Vector2 { X: H_PAD, Y: y },
+                Vector2 { X: left, Y: aligned_y },
                 Vector2 {
-                    X: (width_dip - H_PAD).max(H_PAD + 10.0),
-                    Y: y,
+                    X: right.max(left + 4.0),
+                    Y: aligned_y,
                 },
                 &brush,
                 1.0,

@@ -49,6 +49,7 @@ pub struct ContentTypography {
     pub heading_md: f32,
     pub subheading: f32,
     pub title_font: f32,
+    pub title_bar_h: f32,
     pub todo_font: f32,
     pub todo_line_h: f32,
     pub todo_baseline: f32,
@@ -57,7 +58,6 @@ pub struct ContentTypography {
     pub clip_baseline: f32,
     pub body_sm_font: f32,
     pub edit_font: f32,
-    pub phrase_title_font: f32,
     pub search_font: f32,
     pub index_font: f32,
     pub index_col_w: f32,
@@ -97,6 +97,7 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             heading_md: 15.0,
             subheading: 13.5,
             title_font: 12.5,
+            title_bar_h: 38.0,
             todo_font: 12.0,
             todo_line_h: 17.0,
             todo_baseline: 13.0,
@@ -104,8 +105,7 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             clip_line_h: 16.0,
             clip_baseline: 12.5,
             body_sm_font: 11.0,
-            edit_font: 11.0,
-            phrase_title_font: 11.5,
+            edit_font: 12.0,
             search_font: 10.5,
             index_font: 10.0,
             index_col_w: 14.0,
@@ -119,21 +119,21 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             phrase_row_h: 30.0,
             clip_text_row_h: 44.0,
             clip_min_w: 260.0,
-            search_w: 112.0,
-            search_h: 23.0,
-            edit_win_w: 240.0,
+            search_w: 116.0,
+            search_h: 24.0,
+            edit_win_w: 252.0,
             phrase_win_w: 300.0,
-            tray_menu_w: 122.0,
+            tray_menu_w: 104.0,
             tray_item_h: 28.0,
-            settings_w: 352.0,
-            settings_h: 548.0,
-            settings_row_h: 36.0,
-            settings_ctrl_h: 25.0,
-            settings_dd_item_h: 25.0,
-            about_w: 272.0,
-            about_h: 170.0,
+            settings_w: 356.0,
+            settings_h: 556.0,
+            settings_row_h: 38.0,
+            settings_ctrl_h: 26.0,
+            settings_dd_item_h: 26.0,
+            about_w: 276.0,
+            about_h: 184.0,
             already_w: 252.0,
-            already_h: 146.0,
+            already_h: 148.0,
         },
         FONT_SIZE_LARGE => ContentTypography {
             preset_size: FONT_SIZE_LARGE,
@@ -141,6 +141,7 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             heading_md: 18.0,
             subheading: 16.0,
             title_font: 15.0,
+            title_bar_h: 44.0,
             todo_font: 14.5,
             todo_line_h: 20.0,
             todo_baseline: 15.5,
@@ -148,8 +149,7 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             clip_line_h: 19.0,
             clip_baseline: 15.0,
             body_sm_font: 13.5,
-            edit_font: 13.5,
-            phrase_title_font: 13.5,
+            edit_font: 14.5,
             search_font: 13.0,
             index_font: 12.0,
             index_col_w: 16.0,
@@ -163,21 +163,21 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             phrase_row_h: 36.0,
             clip_text_row_h: 52.0,
             clip_min_w: 284.0,
-            search_w: 130.0,
-            search_h: 26.0,
-            edit_win_w: 264.0,
+            search_w: 138.0,
+            search_h: 28.0,
+            edit_win_w: 280.0,
             phrase_win_w: 324.0,
-            tray_menu_w: 142.0,
+            tray_menu_w: 124.0,
             tray_item_h: 33.0,
-            settings_w: 400.0,
-            settings_h: 590.0,
-            settings_row_h: 42.0,
-            settings_ctrl_h: 29.0,
-            settings_dd_item_h: 29.0,
-            about_w: 312.0,
-            about_h: 192.0,
+            settings_w: 408.0,
+            settings_h: 604.0,
+            settings_row_h: 44.0,
+            settings_ctrl_h: 30.0,
+            settings_dd_item_h: 30.0,
+            about_w: 316.0,
+            about_h: 206.0,
             already_w: 286.0,
-            already_h: 164.0,
+            already_h: 166.0,
         },
         FONT_SIZE_EXTRA_LARGE => ContentTypography {
             preset_size: FONT_SIZE_EXTRA_LARGE,
@@ -185,6 +185,7 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             heading_md: 19.5,
             subheading: 17.5,
             title_font: 16.5,
+            title_bar_h: 48.0,
             todo_font: 16.0,
             todo_line_h: 22.0,
             todo_baseline: 17.0,
@@ -192,8 +193,7 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             clip_line_h: 21.0,
             clip_baseline: 16.5,
             body_sm_font: 15.0,
-            edit_font: 15.0,
-            phrase_title_font: 15.0,
+            edit_font: 16.0,
             search_font: 14.0,
             index_font: 13.0,
             index_col_w: 18.0,
@@ -207,21 +207,21 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             phrase_row_h: 40.0,
             clip_text_row_h: 58.0,
             clip_min_w: 308.0,
-            search_w: 144.0,
-            search_h: 28.0,
-            edit_win_w: 288.0,
+            search_w: 152.0,
+            search_h: 30.0,
+            edit_win_w: 304.0,
             phrase_win_w: 348.0,
-            tray_menu_w: 156.0,
+            tray_menu_w: 136.0,
             tray_item_h: 36.0,
-            settings_w: 436.0,
-            settings_h: 620.0,
-            settings_row_h: 46.0,
-            settings_ctrl_h: 32.0,
-            settings_dd_item_h: 32.0,
-            about_w: 344.0,
-            about_h: 210.0,
+            settings_w: 444.0,
+            settings_h: 636.0,
+            settings_row_h: 48.0,
+            settings_ctrl_h: 33.0,
+            settings_dd_item_h: 33.0,
+            about_w: 348.0,
+            about_h: 224.0,
             already_w: 312.0,
-            already_h: 178.0,
+            already_h: 180.0,
         },
         _ => ContentTypography {
             preset_size: FONT_SIZE_STANDARD,
@@ -229,6 +229,7 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             heading_md: 16.0,
             subheading: 14.5,
             title_font: 13.5,
+            title_bar_h: 40.0,
             todo_font: 13.0,
             todo_line_h: 18.0,
             todo_baseline: 14.0,
@@ -236,8 +237,7 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             clip_line_h: 17.0,
             clip_baseline: 13.5,
             body_sm_font: 12.0,
-            edit_font: 12.0,
-            phrase_title_font: 12.0,
+            edit_font: 13.0,
             search_font: 11.5,
             index_font: 10.5,
             index_col_w: 14.0,
@@ -251,21 +251,21 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             phrase_row_h: 32.0,
             clip_text_row_h: 46.0,
             clip_min_w: 260.0,
-            search_w: 116.0,
-            search_h: 24.0,
-            edit_win_w: 240.0,
+            search_w: 124.0,
+            search_h: 26.0,
+            edit_win_w: 260.0,
             phrase_win_w: 300.0,
-            tray_menu_w: 128.0,
+            tray_menu_w: 112.0,
             tray_item_h: 30.0,
-            settings_w: 360.0,
-            settings_h: 560.0,
-            settings_row_h: 38.0,
-            settings_ctrl_h: 26.0,
-            settings_dd_item_h: 26.0,
-            about_w: 280.0,
-            about_h: 175.0,
+            settings_w: 368.0,
+            settings_h: 572.0,
+            settings_row_h: 40.0,
+            settings_ctrl_h: 28.0,
+            settings_dd_item_h: 28.0,
+            about_w: 286.0,
+            about_h: 190.0,
             already_w: 260.0,
-            already_h: 150.0,
+            already_h: 152.0,
         },
     }
 }
@@ -274,7 +274,6 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
 struct TypographyPool {
     metrics: ContentTypography,
     title: IDWriteTextFormat,
-    phrase_title: IDWriteTextFormat,
     heading_lg: IDWriteTextFormat,
     heading_md: IDWriteTextFormat,
     subheading: IDWriteTextFormat,
@@ -307,17 +306,6 @@ unsafe fn build_typography_pool(dwrite: &IDWriteFactory, size: i32) -> Result<Ty
             None,
         )?;
         title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-
-        let phrase_title = make_fmt(
-            dwrite,
-            yahei,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            m.phrase_title_font,
-            false,
-            true,
-            None,
-        )?;
-        phrase_title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
 
         let heading_lg = make_fmt(
             dwrite,
@@ -494,7 +482,6 @@ unsafe fn build_typography_pool(dwrite: &IDWriteFactory, size: i32) -> Result<Ty
         Ok(TypographyPool {
             metrics: m,
             title,
-            phrase_title,
             heading_lg,
             heading_md,
             subheading,
@@ -575,14 +562,6 @@ impl SharedGpu {
         self.fonts.borrow().title.clone()
     }
 
-    pub fn fmt_content_title(&self) -> IDWriteTextFormat {
-        self.fonts.borrow().title.clone()
-    }
-
-    pub fn fmt_phrase_title(&self) -> IDWriteTextFormat {
-        self.fonts.borrow().phrase_title.clone()
-    }
-
     pub fn fmt_heading_lg(&self) -> IDWriteTextFormat {
         self.fonts.borrow().heading_lg.clone()
     }
@@ -631,19 +610,11 @@ impl SharedGpu {
         self.fonts.borrow().meta.clone()
     }
 
-    pub fn fmt_content_meta(&self) -> IDWriteTextFormat {
-        self.fonts.borrow().meta.clone()
-    }
-
     pub fn fmt_meta_wrap(&self) -> IDWriteTextFormat {
         self.fonts.borrow().meta_wrap.clone()
     }
 
     pub fn fmt_meta_center(&self) -> IDWriteTextFormat {
-        self.fonts.borrow().meta_center.clone()
-    }
-
-    pub fn fmt_content_meta_center(&self) -> IDWriteTextFormat {
         self.fonts.borrow().meta_center.clone()
     }
 
@@ -653,10 +624,6 @@ impl SharedGpu {
 
     pub fn todo_line_height(&self) -> f32 {
         self.fonts.borrow().metrics.todo_line_h
-    }
-
-    pub fn clip_line_height(&self) -> f32 {
-        self.fonts.borrow().metrics.clip_line_h
     }
 
     /// 在借用周期内访问底层 DXGI/D2D/DComp 设备核。
@@ -744,38 +711,32 @@ fn create_device_core(
     force_warp: bool,
     epoch: u64,
 ) -> Result<GpuDeviceCore> {
+    if !force_warp
+        && let Ok(core) = unsafe { try_create_device_core(d2d_factory, D3D_DRIVER_TYPE_HARDWARE, epoch) }
+    {
+        return Ok(core);
+    }
+    unsafe { try_create_device_core(d2d_factory, D3D_DRIVER_TYPE_WARP, epoch) }
+}
+
+unsafe fn try_create_device_core(
+    d2d_factory: &ID2D1Factory1,
+    driver_type: windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE,
+    epoch: u64,
+) -> Result<GpuDeviceCore> {
     unsafe {
         let mut d3d_dev: Option<ID3D11Device> = None;
-        let hw_ok = if force_warp {
-            false
-        } else {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_dev),
-                None,
-                None,
-            )
-            .is_ok()
-        };
-
-        if !hw_ok {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_WARP,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_dev),
-                None,
-                None,
-            )?;
-        }
+        D3D11CreateDevice(
+            None,
+            driver_type,
+            Default::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut d3d_dev),
+            None,
+            None,
+        )?;
 
         let dxgi_dev: IDXGIDevice = d3d_dev.ok_or_else(|| Error::from(E_FAIL))?.cast()?;
         let dxgi_factory: IDXGIFactory2 = match dxgi_dev.GetAdapter().and_then(|a| a.GetParent()) {
@@ -879,6 +840,9 @@ mod tests {
         );
 
         let mut prev_lh = 0.0f32;
+        let mut prev_title_h = 0.0f32;
+        let mut prev_tray_w = 0.0f32;
+        let mut prev_search_h = 0.0f32;
         for sz in [
             FONT_SIZE_SMALL,
             FONT_SIZE_STANDARD,
@@ -887,12 +851,19 @@ mod tests {
         ] {
             let m = content_typography_for(sz);
             assert_eq!(m.preset_size, sz);
-            // 严格保持“主标题 > 正文 > 辅助信息”的和谐层级
+            // 严格保持“主标题 > 正文 > 辅助信息”的和谐层级与容器单调递增
             assert!(m.title_font > m.todo_font);
             assert!(m.todo_font > m.meta_font);
+            assert_eq!(m.edit_font, m.todo_font);
             assert!(m.todo_line_h > prev_lh);
+            assert!(m.title_bar_h > prev_title_h);
+            assert!(m.tray_menu_w > prev_tray_w);
+            assert!(m.search_h > prev_search_h);
             assert!(m.clip_line_h > 0.0);
             prev_lh = m.todo_line_h;
+            prev_title_h = m.title_bar_h;
+            prev_tray_w = m.tray_menu_w;
+            prev_search_h = m.search_h;
         }
 
         unsafe {
@@ -903,7 +874,7 @@ mod tests {
         assert!(!gpu.set_content_font_size(13));
         assert!(gpu.set_content_font_size(16));
         assert_eq!(gpu.content_font_size(), FONT_SIZE_EXTRA_LARGE);
-        assert_eq!(gpu.content_metrics().edit_win_w, 288.0);
+        assert_eq!(gpu.content_metrics().edit_win_w, 304.0);
         assert_eq!(gpu.content_metrics().phrase_win_w, 348.0);
         // 越界小值自动吸附到“小 (12)”
         assert!(gpu.set_content_font_size(10));

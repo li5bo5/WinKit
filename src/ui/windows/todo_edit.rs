@@ -35,28 +35,33 @@ use crate::platform::rich_input::{EditKind, WindowlessRichEdit};
 use crate::platform::theme_sys::ThemePalette;
 use crate::platform::win_layer::{is_point_in_auxiliary_popup, monitor_work_area_for_hwnd_px};
 use crate::ui::backdrop::apply_window_backdrop;
-use crate::ui::gpu::SharedGpu;
+use crate::ui::gpu::{ContentTypography, SharedGpu};
 use crate::ui::surface::WindowSurface;
-use crate::ui::tokens::RADIUS_WINDOW;
+use crate::ui::tokens::{H_PAD, RADIUS_WINDOW};
 use crate::ui::widgets::{RectF, draw_input_frame, draw_text, draw_window_shell};
 use crate::ui::windows::window_shell::{
     begin_caption_drag_and_clamp, paint_window, register_window_class,
 };
 
 const EDIT_CLASS: PCWSTR = w!("WinKit_TodoEditDialog_v3");
-const OUTER_PAD_X: f32 = 14.0;
-const OUTER_PAD_TOP: f32 = 12.0;
-const OUTER_PAD_BOTTOM: f32 = 12.0;
-const HEADER_H: f32 = 24.0;
-const INPUT_PAD_X: f32 = 8.0;
-const INPUT_PAD_Y: f32 = 5.0;
+const OUTER_PAD_X: f32 = H_PAD;
+const OUTER_PAD_TOP: f32 = 14.0;
+const OUTER_PAD_BOTTOM: f32 = 16.0;
+const HEADER_INPUT_GAP: f32 = 8.0;
+const INPUT_PAD_X: f32 = 10.0;
+const INPUT_PAD_Y: f32 = 7.0;
+const OWNER_SUPPRESS_AFTER_DBLCLK_MS: u64 = 220;
 
-fn edit_font_dip(gpu: &SharedGpu) -> f32 {
-    gpu.content_metrics().edit_font
+fn title_h_dip(m: ContentTypography) -> f32 {
+    (m.title_font + 6.0).round()
+}
+
+fn header_total_h_dip(m: ContentTypography) -> f32 {
+    title_h_dip(m) + HEADER_INPUT_GAP
 }
 
 fn min_input_inner_dip(font_dip: f32) -> f32 {
-    (font_dip * 1.25).max(15.0)
+    (font_dip * 1.28).max(16.0)
 }
 
 fn max_input_inner_dip(font_dip: f32) -> f32 {
@@ -79,6 +84,7 @@ static INPUT_BOX_B: AtomicI32 = AtomicI32::new(0);
 static AUX_POPUP_1: AtomicIsize = AtomicIsize::new(0);
 static AUX_POPUP_2: AtomicIsize = AtomicIsize::new(0);
 static EDIT_IS_OPEN: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_OWNER_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static SWALLOW_NEXT_RETURN_CHAR: AtomicU32 = AtomicU32::new(0);
 
 /// 注册当前辅助浮窗 HWND（剪贴板与常用短语），供编辑窗外部双击排除规则实时读取。
@@ -99,7 +105,25 @@ pub fn active_todo_edit_hwnd() -> Option<HWND> {
 
 /// 当前编辑弹窗是否打开。
 pub fn is_todo_edit_open() -> bool {
-    EDIT_IS_OPEN.load(Ordering::Relaxed)
+    EDIT_IS_OPEN.load(Ordering::Acquire)
+}
+
+/// 底层待办主窗是否应屏蔽鼠标交互与窗口激活：
+/// 1) 编辑弹窗存活期间全程屏蔽；
+/// 2) 双击外部/原位关闭后的极短抑制窗（`220ms`）内继续吸收第 2 击残余鼠标事件，防止透传重开新窗。
+pub fn should_block_owner_input() -> bool {
+    if EDIT_IS_OPEN.load(Ordering::Acquire) {
+        return true;
+    }
+    let until = SUPPRESS_OWNER_UNTIL_MS.load(Ordering::Acquire);
+    until != 0 && unsafe { GetTickCount64() } < until
+}
+
+fn mark_owner_input_suppressed(now_ms: u64) {
+    SUPPRESS_OWNER_UNTIL_MS.store(
+        now_ms.saturating_add(OWNER_SUPPRESS_AFTER_DBLCLK_MS),
+        Ordering::Release,
+    );
 }
 
 /// 主动关闭取消当前编辑弹窗。
@@ -140,20 +164,22 @@ pub fn open_todo_edit_dialog(
     palette: ThemePalette,
     on_done: impl FnOnce(Option<String>) + 'static,
 ) {
-    // 若已有旧编辑窗，先关闭并清零残留回车吞字标志
+    // 若已有旧编辑窗，先关闭并清零残留回车吞字标志与旧抑制窗
     close_todo_edit_dialog();
+    SUPPRESS_OWNER_UNTIL_MS.store(0, Ordering::Release);
     SWALLOW_NEXT_RETURN_CHAR.store(0, Ordering::Relaxed);
     ensure_class_registered();
 
     let is_new = initial_text.is_none();
     let m = gpu.content_metrics();
     let font_dip = m.edit_font;
+    let header_h = header_total_h_dip(m);
     let init_w_dip = m.edit_win_w;
     let min_inner = min_input_inner_dip(font_dip);
     let dpi = unsafe { GetDpiForWindow(owner_hwnd).max(96) };
     let scale = dpi as f32 / 96.0;
     let init_h_dip =
-        OUTER_PAD_TOP + HEADER_H + (min_inner + INPUT_PAD_Y * 2.0) + OUTER_PAD_BOTTOM;
+        OUTER_PAD_TOP + header_h + (min_inner + INPUT_PAD_Y * 2.0) + OUTER_PAD_BOTTOM;
     let w_px = (init_w_dip * scale).round() as i32;
     let h_px = (init_h_dip * scale).round() as i32;
 
@@ -186,7 +212,7 @@ pub fn open_todo_edit_dialog(
 
     let actual_dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
     let actual_scale = actual_dpi as f32 / 96.0;
-    let input_frame_dip = compute_input_frame_dip(init_w_dip, init_h_dip, min_inner);
+    let input_frame_dip = compute_input_frame_dip(init_w_dip, init_h_dip, header_h, min_inner);
     let inner_px = compute_inner_rect_px(input_frame_dip, actual_scale);
 
     let Ok(mut rich) = WindowlessRichEdit::new(
@@ -228,7 +254,8 @@ pub fn open_todo_edit_dialog(
 
     let (target_h_dip, fits_without_scroll) = measure_desired_dialog_height_dip(&state);
     state.height_dip = target_h_dip;
-    state.input_frame_dip = compute_input_frame_dip(state.width_dip, target_h_dip, min_inner);
+    state.input_frame_dip =
+        compute_input_frame_dip(state.width_dip, target_h_dip, header_h, min_inner);
     let new_w_px = (state.width_dip * actual_scale).round() as i32;
     let new_h_px = (target_h_dip * actual_scale).round() as i32;
     let (cx, cy) = compute_center_over_owner(owner_hwnd, new_w_px, new_h_px);
@@ -305,7 +332,12 @@ pub fn update_todo_edit_theme(palette: ThemePalette) {
             st.rich.set_font_dip(m.edit_font);
             let scale = st.dpi as f32 / 96.0;
             let min_inner = min_input_inner_dip(m.edit_font);
-            st.input_frame_dip = compute_input_frame_dip(st.width_dip, st.height_dip, min_inner);
+            st.input_frame_dip = compute_input_frame_dip(
+                st.width_dip,
+                st.height_dip,
+                header_total_h_dip(m),
+                min_inner,
+            );
             let rc = compute_inner_rect_px(st.input_frame_dip, scale);
             st.rich.set_bounds_and_theme(rc, st.dpi, palette.is_dark);
             let mut resize_plan = None;
@@ -342,8 +374,13 @@ pub fn update_todo_edit_theme(palette: ThemePalette) {
     }
 }
 
-fn compute_input_frame_dip(dialog_w_dip: f32, dialog_h_dip: f32, min_inner_dip: f32) -> RectF {
-    let top = OUTER_PAD_TOP + HEADER_H;
+fn compute_input_frame_dip(
+    dialog_w_dip: f32,
+    dialog_h_dip: f32,
+    header_h_dip: f32,
+    min_inner_dip: f32,
+) -> RectF {
+    let top = OUTER_PAD_TOP + header_h_dip;
     let min_frame_h = min_inner_dip + INPUT_PAD_Y * 2.0;
     let h = (dialog_h_dip - top - OUTER_PAD_BOTTOM).max(min_frame_h);
     RectF::new(OUTER_PAD_X, top, dialog_w_dip - OUTER_PAD_X * 2.0, h)
@@ -355,18 +392,21 @@ fn compute_inner_rect_px(frame_dip: RectF, scale: f32) -> RECT {
     let frame_r = (frame_dip.right() * scale).round() as i32;
     let frame_b = (frame_dip.bottom() * scale).round() as i32;
     let pad_x = (INPUT_PAD_X * scale).round() as i32;
-    // 纵向内边距取 floor，确保 inner_h 始终 >= 实测自然行高且上下物理留白严格对称（偏差 <= 1px）
-    let pad_y = (INPUT_PAD_Y * scale).floor() as i32;
+    // 上边距取 round、下边距取 floor：既确保 inner_h >= 实测自然行高杜绝误滚，又让 125%/150% 非整数缩放下光标上下留白对称（误差 <= 1px）
+    let pad_top = (INPUT_PAD_Y * scale).round() as i32;
+    let pad_bot = (INPUT_PAD_Y * scale).floor() as i32;
     RECT {
         left: frame_l + pad_x,
-        top: frame_t + pad_y,
+        top: frame_t + pad_top,
         right: (frame_r - pad_x).max(frame_l + pad_x + 10),
-        bottom: (frame_b - pad_y).max(frame_t + pad_y + 10),
+        bottom: (frame_b - pad_bot).max(frame_t + pad_top + 10),
     }
 }
 
 fn measure_desired_dialog_height_dip(state: &EditDialogState) -> (f32, bool) {
-    let font_dip = edit_font_dip(&state.gpu);
+    let m = state.gpu.content_metrics();
+    let font_dip = m.edit_font;
+    let header_h = header_total_h_dip(m);
     let min_inner = min_input_inner_dip(font_dip);
     let max_inner = max_input_inner_dip(font_dip);
     let scale = state.dpi as f32 / 96.0;
@@ -379,7 +419,7 @@ fn measure_desired_dialog_height_dip(state: &EditDialogState) -> (f32, bool) {
     let nat_dip = raw_nat_dip.clamp(min_inner, max_inner);
     let input_h_dip = nat_dip + INPUT_PAD_Y * 2.0;
     (
-        OUTER_PAD_TOP + HEADER_H + input_h_dip + OUTER_PAD_BOTTOM,
+        OUTER_PAD_TOP + header_h + input_h_dip + OUTER_PAD_BOTTOM,
         fits_without_scroll,
     )
 }
@@ -398,8 +438,10 @@ fn sync_adaptive_height_outside_borrow() {
             return None;
         }
         st.height_dip = desired_h;
-        let min_inner = min_input_inner_dip(edit_font_dip(&st.gpu));
-        st.input_frame_dip = compute_input_frame_dip(st.width_dip, desired_h, min_inner);
+        let m = st.gpu.content_metrics();
+        let min_inner = min_input_inner_dip(m.edit_font);
+        st.input_frame_dip =
+            compute_input_frame_dip(st.width_dip, desired_h, header_total_h_dip(m), min_inner);
         let scale = st.dpi as f32 / 96.0;
         let inner_px = compute_inner_rect_px(st.input_frame_dip, scale);
         st.rich.set_bounds_and_theme(inner_px, st.dpi, st.palette.is_dark);
@@ -500,12 +542,18 @@ fn render_edit() {
         let _ = surf.render(gpu, |ctx| {
             draw_window_shell(ctx, w_dip, h_dip, p, false);
 
-            let fmt_title = gpu.fmt_phrase_title();
+            let m = gpu.content_metrics();
+            let fmt_title = gpu.fmt_title();
             draw_text(
                 ctx,
                 title,
                 &fmt_title,
-                RectF::new(OUTER_PAD_X, OUTER_PAD_TOP - 2.0, (w_dip - OUTER_PAD_X * 2.0).max(80.0), 20.0),
+                RectF::new(
+                    OUTER_PAD_X,
+                    OUTER_PAD_TOP,
+                    (w_dip - OUTER_PAD_X * 2.0).max(80.0),
+                    title_h_dip(m),
+                ),
                 p.text_primary,
             );
 
@@ -643,6 +691,8 @@ unsafe extern "system" fn edit_mouse_ll_proc(
 
                 if !in_input {
                     LAST_CLICK_MS.store(0, Ordering::Relaxed);
+                    // 提前写入短抑制窗，彻底吸收第 2 击残余 WM_LBUTTONDBLCLK/WM_LBUTTONUP，防止原地双击关窗后透传给底层待办窗重开新框
+                    mark_owner_input_suppressed(now);
                     unsafe {
                         let _ = PostMessageW(
                             Some(HWND(edit_raw as *mut c_void)),
@@ -876,6 +926,7 @@ unsafe extern "system" fn edit_wnd_proc(
             if in_input_frame {
                 render_edit();
             } else if msg == WM_LBUTTONDBLCLK {
+                mark_owner_input_suppressed(unsafe { GetTickCount64() });
                 commit_and_close(true);
             } else {
                 begin_caption_drag_and_clamp(hwnd);
@@ -959,8 +1010,14 @@ unsafe extern "system" fn edit_wnd_proc(
                     .set_bounds_and_theme(approx_inner_px, new_dpi, st.palette.is_dark);
                 let (desired_h, fits_without_scroll) = measure_desired_dialog_height_dip(st);
                 st.height_dip = desired_h;
-                let min_inner = min_input_inner_dip(edit_font_dip(&st.gpu));
-                st.input_frame_dip = compute_input_frame_dip(st.width_dip, desired_h, min_inner);
+                let m = st.gpu.content_metrics();
+                let min_inner = min_input_inner_dip(m.edit_font);
+                st.input_frame_dip = compute_input_frame_dip(
+                    st.width_dip,
+                    desired_h,
+                    header_total_h_dip(m),
+                    min_inner,
+                );
                 let inner_px = compute_inner_rect_px(st.input_frame_dip, scale);
                 st.rich
                     .set_bounds_and_theme(inner_px, new_dpi, st.palette.is_dark);
@@ -1020,5 +1077,31 @@ unsafe extern "system" fn edit_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_input_block_covers_open_and_post_close_suppression_window() {
+        EDIT_IS_OPEN.store(false, Ordering::Release);
+        SUPPRESS_OWNER_UNTIL_MS.store(0, Ordering::Release);
+        assert!(!should_block_owner_input());
+
+        EDIT_IS_OPEN.store(true, Ordering::Release);
+        assert!(should_block_owner_input());
+
+        let now = unsafe { GetTickCount64() };
+        mark_owner_input_suppressed(now);
+        EDIT_IS_OPEN.store(false, Ordering::Release);
+        // 编辑窗刚关闭后仍处于 220ms 抑制窗口内，吞掉双击残余鼠标事件
+        assert!(should_block_owner_input());
+
+        // 抑制窗口过期后恢复底层待办窗正常响应
+        SUPPRESS_OWNER_UNTIL_MS.store(now.saturating_sub(1), Ordering::Release);
+        assert!(!should_block_owner_input());
+        SUPPRESS_OWNER_UNTIL_MS.store(0, Ordering::Release);
     }
 }

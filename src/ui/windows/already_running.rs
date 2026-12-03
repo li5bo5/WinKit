@@ -19,8 +19,8 @@ use crate::platform::theme_sys::ThemePalette;
 use crate::ui::backdrop::apply_window_backdrop;
 use crate::ui::gpu::SharedGpu;
 use crate::ui::surface::WindowSurface;
-use crate::ui::tokens::RADIUS_WINDOW;
-use crate::ui::widgets::{RectF, draw_text, draw_window_shell};
+use crate::ui::tokens::{H_PAD, RADIUS_WINDOW};
+use crate::ui::widgets::{RectF, draw_hairline_separator_inset, draw_text, draw_window_shell};
 use crate::ui::windows::window_shell::{
     apply_wm_dpichanged, begin_caption_drag_and_clamp, center_rect_on_primary_px, paint_window,
     register_window_class, sync_window_dpi_size,
@@ -126,7 +126,7 @@ fn render_already() {
         };
         let w = st.width_dip;
         let h = st.height_dip;
-        let scale_k = h / 150.0;
+        let scale_k = h / 152.0;
         let Some(surf) = st.surface.as_mut() else {
             return;
         };
@@ -143,22 +143,30 @@ fn render_already() {
                 ctx,
                 "WinKit",
                 &fmt_md,
-                RectF::new(16.0, (16.0 * scale_k).round(), w - 32.0, (26.0 * scale_k).round()),
+                RectF::new(H_PAD, (16.0 * scale_k).round(), w - H_PAD * 2.0, (26.0 * scale_k).round()),
                 p.text_primary,
+            );
+
+            draw_hairline_separator_inset(
+                ctx,
+                (50.0 * scale_k).round(),
+                H_PAD * 2.0,
+                w - H_PAD * 2.0,
+                p,
             );
 
             draw_text(
                 ctx,
                 "程序已启动",
                 &fmt_sub,
-                RectF::new(16.0, (56.0 * scale_k).round(), w - 32.0, (24.0 * scale_k).round()),
+                RectF::new(H_PAD, (64.0 * scale_k).round(), w - H_PAD * 2.0, (24.0 * scale_k).round()),
                 p.text_primary,
             );
             draw_text(
                 ctx,
                 "WinKit 正在系统后台常驻运行",
                 &fmt_meta,
-                RectF::new(16.0, (92.0 * scale_k).round(), w - 32.0, (20.0 * scale_k).round()),
+                RectF::new(H_PAD, (98.0 * scale_k).round(), w - H_PAD * 2.0, (20.0 * scale_k).round()),
                 p.text_secondary,
             );
         });

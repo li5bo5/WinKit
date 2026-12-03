@@ -310,3 +310,40 @@ pub fn draw_icon_restore(
         );
     }
 }
+
+/// 绘制矢量图标 7：`⌄ / ⌃`（下拉框圆头细线折角箭头；`up = true` 展开朝上，`false` 收起朝下）。
+pub fn draw_icon_chevron(
+    ctx: &ID2D1DeviceContext,
+    stroke: &ID2D1StrokeStyle,
+    cx: f32,
+    cy: f32,
+    up: bool,
+    color: D2D1_COLOR_F,
+) {
+    unsafe {
+        let Ok(brush) = ctx.CreateSolidColorBrush(&color, None) else {
+            return;
+        };
+        let half_w = 3.5;
+        let half_h = 1.9;
+        let (tip_y, edge_y) = if up {
+            (cy - half_h, cy + half_h)
+        } else {
+            (cy + half_h, cy - half_h)
+        };
+        ctx.DrawLine(
+            Vector2 { X: cx - half_w, Y: edge_y },
+            Vector2 { X: cx, Y: tip_y },
+            &brush,
+            1.4,
+            stroke,
+        );
+        ctx.DrawLine(
+            Vector2 { X: cx, Y: tip_y },
+            Vector2 { X: cx + half_w, Y: edge_y },
+            &brush,
+            1.4,
+            stroke,
+        );
+    }
+}

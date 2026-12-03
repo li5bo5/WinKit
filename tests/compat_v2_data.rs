@@ -15,6 +15,7 @@ use winkit::domain::model::{
     parse_iso8601_epoch_secs,
 };
 use winkit::domain::todo_policy::{restore_todo_item, toggle_todo_completed};
+use winkit::platform::media_crypto::{cleanup_orphan_png_files, safe_delete_item_files};
 use winkit::storage::jsonl::{DebouncedJsonLinesStorage, JsonLinesStorage, SettingsStore};
 use winkit::storage::paths::AppPaths;
 
@@ -261,6 +262,66 @@ fn v3_policies_pin_fifo_3_clear_unpinned_and_todo_restore_roundtrip() {
         serde_json::from_str(raw_todos.lines().next().unwrap()).unwrap();
     assert_eq!(first_obj.as_object().unwrap().len(), 5);
     assert_eq!(first_obj["IsCompleted"], false);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn portable_folder_move_preserves_images_and_confines_deletion_to_current_data_dir() {
+    let base = create_v2_fixture_dir();
+    let paths = AppPaths::from_base_dir(&base);
+    paths.ensure_directories().unwrap();
+
+    // 模拟整个绿色版文件夹从 D:\OldDesktop\WinKit 挪到新位置 base：
+    // clipboard.jsonl 里仍记录着旧绝对路径，实际图片已随文件夹挪到当前 Data/clipboard/
+    let live_img = paths.clipboard_images_dir().join("keep123.png");
+    let live_thumb = paths.clipboard_thumbnails_dir().join("keep123_thumb.png");
+    let orphan_img = paths.clipboard_images_dir().join("orphan999.png");
+    fs::write(&live_img, b"fake_png").unwrap();
+    fs::write(&live_thumb, b"fake_thumb").unwrap();
+    fs::write(&orphan_img, b"orphan_png").unwrap();
+
+    // 将三个文件的修改时间都拨回 10 分钟前（超过 3 分钟孤立宽限期）
+    let ten_min_ago = SystemTime::now() - std::time::Duration::from_secs(600);
+    for p in [&live_img, &live_thumb, &orphan_img] {
+        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_times(fs::FileTimes::new().set_modified(ten_min_ago))
+            .unwrap();
+    }
+
+    let moved_item = ClipboardItem::new_image(
+        r"D:\OldDesktop\WinKit\Data\clipboard\images\keep123.png".into(),
+        r"D:\OldDesktop\WinKit\Data\clipboard\thumbnails\keep123_thumb.png".into(),
+        "ABC".into(),
+        8,
+        "100×100".into(),
+        "2026-11-26T10:00:00+08:00".into(),
+    );
+
+    // 1. 孤立文件清理必须保留按文件名匹配的 keep123，仅清理真正无引用的 orphan999
+    let deleted = cleanup_orphan_png_files(&paths, std::slice::from_ref(&moved_item));
+    assert_eq!(deleted, 1);
+    assert!(live_img.is_file(), "搬迁文件夹后现存图片绝不可被当孤立文件误删");
+    assert!(live_thumb.is_file(), "搬迁文件夹后现存缩略图绝不可被误删");
+    assert!(!orphan_img.exists(), "真正无引用的过期孤立文件应被清理");
+
+    // 2. 删除该记录时，必须精准删除当前 Data/clipboard/ 下的文件，且绝不触碰外部目录同名文件
+    let outside_file = base.join("outside_secret.png");
+    fs::write(&outside_file, b"do_not_touch").unwrap();
+    let tampered = ClipboardItem::new_image(
+        outside_file.to_string_lossy().into_owned(),
+        String::new(),
+        "X".into(),
+        12,
+        "1×1".into(),
+        "2026-11-26T10:00:00+08:00".into(),
+    );
+    safe_delete_item_files(&paths, &tampered);
+    assert!(outside_file.is_file(), "Data/clipboard 之外的文件绝不可被删除");
+
+    safe_delete_item_files(&paths, &moved_item);
+    assert!(!live_img.exists());
+    assert!(!live_thumb.exists());
 
     let _ = fs::remove_dir_all(&base);
 }

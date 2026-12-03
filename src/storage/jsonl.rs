@@ -277,6 +277,7 @@ where
     state: Arc<(Mutex<DebouncedState<T>>, Condvar)>,
     write_lock: Arc<Mutex<()>>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
+    last_write_ok: Arc<AtomicBool>,
     disposed: AtomicBool,
 }
 
@@ -297,6 +298,7 @@ where
             )),
             write_lock: Arc::new(Mutex::new(())),
             worker: Mutex::new(None),
+            last_write_ok: Arc::new(AtomicBool::new(true)),
             disposed: AtomicBool::new(false),
         }
     }
@@ -309,6 +311,7 @@ where
         let inner = Arc::clone(&self.inner);
         let state = Arc::clone(&self.state);
         let write_lock = Arc::clone(&self.write_lock);
+        let last_write_ok = Arc::clone(&self.last_write_ok);
         let handle = thread::spawn(move || {
             let (lock, cvar) = &*state;
             loop {
@@ -353,7 +356,7 @@ where
                     }
                 };
                 if let Some(data) = snapshot {
-                    let _ = inner.save(&data);
+                    last_write_ok.store(inner.save(&data).is_ok(), Ordering::Release);
                 }
             }
         });
@@ -377,7 +380,9 @@ where
             st.deadline = None;
             cvar.notify_all();
         }
-        self.inner.save(items)
+        let res = self.inner.save(items);
+        self.last_write_ok.store(res.is_ok(), Ordering::Release);
+        res
     }
 
     /// 入队异步防抖写盘；重复调用自动覆盖旧快照并重新计时。
@@ -408,7 +413,11 @@ where
             data
         };
         if let Some(data) = snapshot {
-            self.inner.save(&data)?;
+            let res = self.inner.save(&data);
+            self.last_write_ok.store(res.is_ok(), Ordering::Release);
+            res?;
+        } else if !self.last_write_ok.load(Ordering::Acquire) {
+            return Err(io::Error::other("前序防抖写盘失败"));
         }
         Ok(())
     }

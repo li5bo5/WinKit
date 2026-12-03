@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -20,15 +20,15 @@ use windows::core::{PCWSTR, w};
 use crate::domain::clipboard_policy::prune_expired_recycle_bin;
 use crate::domain::model::{RecycleBinItem, parse_iso8601_epoch_nanos};
 use crate::platform::theme_sys::ThemePalette;
-use crate::platform::win_layer::{now_epoch_secs, record_step};
+use crate::platform::win_layer::{monitor_work_area_for_point_px, now_epoch_secs, record_step};
 use crate::storage::jsonl::JsonLinesStorage;
 use crate::ui::backdrop::apply_window_backdrop;
-use crate::ui::gpu::SharedGpu;
+use crate::ui::gpu::{ContentTypography, SharedGpu};
 use crate::ui::surface::WindowSurface;
 use crate::ui::tokens::{H_PAD, RADIUS_WINDOW, draw_icon_close, draw_icon_restore};
 use crate::ui::widgets::{
-    RectF, draw_card, draw_icon_btn_bg, draw_pill_button, draw_resize_grip, draw_text,
-    draw_thin_scrollbar, draw_window_shell,
+    RectF, draw_card, draw_danger_pill_button, draw_hairline_separator, draw_icon_btn_bg,
+    draw_resize_grip, draw_text, draw_thin_scrollbar, draw_window_shell,
 };
 use crate::ui::windows::window_shell::{
     ResizeSession, apply_wm_dpichanged, begin_caption_drag_and_clamp, center_rect_on_primary_px,
@@ -41,9 +41,15 @@ const DEFAULT_W: f32 = 320.0;
 const DEFAULT_H: f32 = 440.0;
 const MIN_W: f32 = 240.0;
 const MIN_H: f32 = 260.0;
-const TITLE_H: f32 = 40.0;
-const COUNT_H: f32 = 22.0;
-const FOOTER_H: f32 = 46.0;
+const COUNT_H: f32 = 26.0;
+
+fn footer_btn_h(m: &ContentTypography) -> f32 {
+    m.settings_ctrl_h + 2.0
+}
+
+fn footer_h(m: &ContentTypography) -> f32 {
+    footer_btn_h(m) + 24.0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistCardBtn {
@@ -61,6 +67,9 @@ struct HistoryState {
     surface: Option<WindowSurface>,
     storage: Rc<JsonLinesStorage<RecycleBinItem>>,
     items: Vec<RecycleBinItem>,
+    cached_heights: Vec<f32>,
+    heights_dirty: bool,
+    last_measured_key: (u32, u32),
     retention_days: i32,
     scroll_offset: f32,
     hovered_row: Option<usize>,
@@ -68,7 +77,7 @@ struct HistoryState {
     hovered_close: bool,
     hovered_clear: bool,
     resize: ResizeSession,
-    on_restore: Rc<dyn Fn(RecycleBinItem)>,
+    on_restore: Rc<dyn Fn(RecycleBinItem) -> bool>,
 }
 
 thread_local! {
@@ -82,7 +91,7 @@ pub fn show_todo_history_window(
     palette: ThemePalette,
     storage: Rc<JsonLinesStorage<RecycleBinItem>>,
     retention_days: i32,
-    on_restore: Rc<dyn Fn(RecycleBinItem)>,
+    on_restore: Rc<dyn Fn(RecycleBinItem) -> bool>,
 ) {
     let existing = HIST_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
@@ -107,7 +116,10 @@ pub fn show_todo_history_window(
 
     ensure_class_registered();
 
-    let (x, y, w_px, h_px, init_dpi) = center_rect_on_primary_px(DEFAULT_W, DEFAULT_H);
+    let (work, p_scale) = monitor_work_area_for_point_px(POINT { x: 0, y: 0 });
+    let max_h_dip = ((work.height() as f32 / p_scale.max(1.0)) - 32.0).max(MIN_H);
+    let init_h_dip = DEFAULT_H.min(max_h_dip);
+    let (x, y, w_px, h_px, init_dpi) = center_rect_on_primary_px(DEFAULT_W, init_h_dip);
 
     let hwnd = unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
@@ -130,10 +142,10 @@ pub fn show_todo_history_window(
         h
     };
 
-    let actual_dpi = sync_window_dpi_size(hwnd, DEFAULT_W, DEFAULT_H, init_dpi);
+    let actual_dpi = sync_window_dpi_size(hwnd, DEFAULT_W, init_h_dip, init_dpi);
     let actual_scale = actual_dpi as f32 / 96.0;
     let phys_w = (DEFAULT_W * actual_scale).round().max(1.0) as u32;
-    let phys_h = (DEFAULT_H * actual_scale).round().max(1.0) as u32;
+    let phys_h = (init_h_dip * actual_scale).round().max(1.0) as u32;
 
     let mut surface = WindowSurface::new(&gpu, hwnd).ok();
     if let Some(surf) = surface.as_mut() {
@@ -144,12 +156,15 @@ pub fn show_todo_history_window(
         hwnd,
         dpi: actual_dpi,
         width_dip: DEFAULT_W,
-        height_dip: DEFAULT_H,
+        height_dip: init_h_dip,
         palette,
         gpu,
         surface,
         storage,
         items: Vec::new(),
+        cached_heights: Vec::new(),
+        heights_dirty: true,
+        last_measured_key: (0, 0),
         retention_days,
         scroll_offset: 0.0,
         hovered_row: None,
@@ -220,6 +235,7 @@ fn reload_and_prune_items(st: &mut HistoryState) {
             .then_with(|| b.deleted_at.cmp(&a.deleted_at))
     });
     st.items = loaded;
+    st.heights_dirty = true;
     clamp_scroll(st);
 }
 
@@ -229,14 +245,19 @@ fn card_action_rects(card_rc: RectF) -> (RectF, RectF) {
     (rest_rc, del_rc)
 }
 
-fn hit_test_history_row(st: &HistoryState, mx: f32, my: f32) -> (Option<usize>, Option<HistCardBtn>) {
-    let vp = list_viewport(st.width_dip, st.height_dip);
+fn hit_test_history_row(
+    st: &mut HistoryState,
+    mx: f32,
+    my: f32,
+) -> (Option<usize>, Option<HistCardBtn>) {
+    let m = st.gpu.content_metrics();
+    let vp = list_viewport(st.width_dip, st.height_dip, &m);
     if !vp.contains(mx, my) {
         return (None, None);
     }
-    let heights = card_heights(st);
+    ensure_card_heights(st);
     let mut y = vp.y - st.scroll_offset;
-    for (i, &ch) in heights.iter().enumerate() {
+    for (i, &ch) in st.cached_heights.iter().enumerate() {
         let card_rc = RectF::new(H_PAD, y, st.width_dip - H_PAD * 2.0, ch);
         if card_rc.contains(mx, my) {
             let (rest_rc, del_rc) = card_action_rects(card_rc);
@@ -254,40 +275,50 @@ fn hit_test_history_row(st: &HistoryState, mx: f32, my: f32) -> (Option<usize>, 
     (None, None)
 }
 
-fn list_viewport(w_dip: f32, h_dip: f32) -> RectF {
+fn list_viewport(w_dip: f32, h_dip: f32, m: &ContentTypography) -> RectF {
+    let fh = footer_h(m);
     RectF::new(
         0.0,
-        TITLE_H + COUNT_H,
+        m.title_bar_h + COUNT_H,
         w_dip,
-        (h_dip - TITLE_H - COUNT_H - FOOTER_H).max(40.0),
+        (h_dip - m.title_bar_h - COUNT_H - fh).max(40.0),
     )
 }
 
-fn close_btn_rect(w_dip: f32) -> RectF {
-    RectF::new(w_dip - H_PAD - 26.0, 7.0, 26.0, 26.0)
+fn close_btn_rect(w_dip: f32, title_h: f32) -> RectF {
+    RectF::new(w_dip - H_PAD - 26.0, ((title_h - 26.0) * 0.5).round(), 26.0, 26.0)
 }
 
-fn clear_btn_rect(w_dip: f32, h_dip: f32) -> RectF {
-    RectF::new(w_dip - H_PAD - 80.0, h_dip - FOOTER_H + 10.0, 80.0, 26.0)
+fn clear_btn_rect(w_dip: f32, h_dip: f32, m: &ContentTypography) -> RectF {
+    let fh = footer_h(m);
+    let bw = (88.0 * (m.body_sm_font / 12.0)).round();
+    let bh = footer_btn_h(m);
+    RectF::new(w_dip - H_PAD - bw, h_dip - fh + ((fh - bh) * 0.5).round(), bw, bh)
 }
 
-fn card_heights(st: &HistoryState) -> Vec<f32> {
-    let text_w = (st.width_dip - H_PAD * 2.0 - 66.0).max(60.0);
+fn ensure_card_heights(st: &mut HistoryState) {
+    let text_w = (st.width_dip - H_PAD * 2.0 - 70.0).max(60.0);
     let m = st.gpu.content_metrics();
     let lh = m.todo_line_h;
+    let key = (text_w.to_bits(), lh.to_bits());
+    if !st.heights_dirty && st.cached_heights.len() == st.items.len() && st.last_measured_key == key
+    {
+        return;
+    }
     let max_h = 3.0 * lh;
-    let extra_h = (m.meta_font + 18.0).round();
+    let extra_h = (m.meta_font + 20.0).round();
     let fmt = st.gpu.fmt_todo_wrap();
-    st.items
-        .iter()
-        .map(|it| {
-            let th = st
-                .gpu
-                .measure_text_height(&it.title, &fmt, text_w, max_h)
-                .clamp(lh, max_h);
-            (th + extra_h).ceil()
-        })
-        .collect()
+    st.cached_heights.clear();
+    st.cached_heights.reserve(st.items.len());
+    for it in &st.items {
+        let th = st
+            .gpu
+            .measure_text_height(&it.title, &fmt, text_w, max_h)
+            .clamp(lh, max_h);
+        st.cached_heights.push((th + extra_h).ceil());
+    }
+    st.last_measured_key = key;
+    st.heights_dirty = false;
 }
 
 fn total_content_h(heights: &[f32]) -> f32 {
@@ -295,9 +326,10 @@ fn total_content_h(heights: &[f32]) -> f32 {
 }
 
 fn clamp_scroll(st: &mut HistoryState) {
-    let vp = list_viewport(st.width_dip, st.height_dip);
-    let heights = card_heights(st);
-    let max_s = (total_content_h(&heights) - vp.h).max(0.0);
+    ensure_card_heights(st);
+    let m = st.gpu.content_metrics();
+    let vp = list_viewport(st.width_dip, st.height_dip, &m);
+    let max_s = (total_content_h(&st.cached_heights) - vp.h).max(0.0);
     st.scroll_offset = st.scroll_offset.clamp(0.0, max_s);
 }
 
@@ -309,64 +341,74 @@ fn render_history() {
         let Some(st) = guard.as_mut() else {
             return;
         };
-        let heights = card_heights(st);
-        let content_h = total_content_h(&heights);
-        let vp = list_viewport(st.width_dip, st.height_dip);
-        let close_rc = close_btn_rect(st.width_dip);
-        let clear_rc = clear_btn_rect(st.width_dip, st.height_dip);
+        ensure_card_heights(st);
+        let m = st.gpu.content_metrics();
+        let fh = footer_h(&m);
+        let content_h = total_content_h(&st.cached_heights);
+        let vp = list_viewport(st.width_dip, st.height_dip, &m);
+        let close_rc = close_btn_rect(st.width_dip, m.title_bar_h);
+        let clear_rc = clear_btn_rect(st.width_dip, st.height_dip, &m);
 
         let Some(surf) = st.surface.as_mut() else {
             return;
         };
         let gpu = &st.gpu;
         let p = &st.palette;
+        let heights = &st.cached_heights;
+        let items = &st.items;
+        let hovered_row = st.hovered_row;
+        let hovered_card_btn = st.hovered_card_btn;
+        let hovered_close = st.hovered_close;
+        let hovered_clear = st.hovered_clear;
+        let scroll_offset = st.scroll_offset;
         let w = st.width_dip;
         let h = st.height_dip;
-        let count_text = format!("共 {} 条历史记录", st.items.len());
+        let count_text = format!("共 {} 条历史记录", items.len());
 
         let _ = surf.render(gpu, |ctx| {
             draw_window_shell(ctx, w, h, p, false);
 
-            let m = gpu.content_metrics();
-            let fmt_title = gpu.fmt_content_title();
-            let fmt_meta = gpu.fmt_content_meta();
-            let fmt_meta_center = gpu.fmt_content_meta_center();
-            let meta_reserve = (m.meta_font + 14.0).round();
+            let fmt_title = gpu.fmt_title();
+            let fmt_meta = gpu.fmt_meta();
+            let fmt_meta_center = gpu.fmt_meta_center();
+            let fmt_todo = gpu.fmt_todo_wrap();
+            let meta_reserve = (m.meta_font + 16.0).round();
             let meta_row_h = (m.meta_font + 4.0).round();
 
             draw_text(
                 ctx,
                 "待办历史",
                 &fmt_title,
-                RectF::new(H_PAD, 0.0, w - H_PAD * 2.0 - 34.0, TITLE_H),
+                RectF::new(H_PAD, 0.0, w - H_PAD * 2.0 - 34.0, m.title_bar_h),
                 p.text_primary,
             );
-            draw_icon_btn_bg(ctx, close_rc, st.hovered_close, true, p);
+            draw_icon_btn_bg(ctx, close_rc, hovered_close, true, p);
             draw_icon_close(
                 ctx,
                 &gpu.round_stroke,
                 close_rc.cx(),
                 close_rc.cy(),
                 4.2,
-                if st.hovered_close {
+                if hovered_close {
                     p.text_on_brand
                 } else {
                     p.text_secondary
                 },
             );
+            draw_hairline_separator(ctx, m.title_bar_h - 1.0, w, p);
 
             draw_text(
                 ctx,
                 &count_text,
                 &fmt_meta,
-                RectF::new(H_PAD, TITLE_H, w - H_PAD * 2.0, COUNT_H),
+                RectF::new(H_PAD, m.title_bar_h, w - H_PAD * 2.0, COUNT_H),
                 p.text_tertiary,
             );
 
             unsafe {
                 ctx.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
-            if st.items.is_empty() {
+            if items.is_empty() {
                 draw_text(
                     ctx,
                     "暂无历史记录",
@@ -375,35 +417,44 @@ fn render_history() {
                     p.text_tertiary,
                 );
             } else {
-                let mut y = vp.y - st.scroll_offset;
-                for (i, item) in st.items.iter().enumerate() {
+                let mut y = vp.y - scroll_offset;
+                for (i, item) in items.iter().enumerate() {
                     let ch = heights[i];
                     if y + ch >= vp.y && y <= vp.bottom() {
                         let card_rc = RectF::new(H_PAD, y, w - H_PAD * 2.0, ch);
                         draw_card(ctx, card_rc, p);
 
-                        let is_hov = st.hovered_row == Some(i);
-                        let text_w = card_rc.w - if is_hov { 66.0 } else { 20.0 };
-                        let fmt_todo = gpu.fmt_todo_wrap();
+                        let is_hov = hovered_row == Some(i);
+                        let text_w = card_rc.w - if is_hov { 70.0 } else { 24.0 };
                         draw_text(
                             ctx,
                             &item.title,
                             &fmt_todo,
-                            RectF::new(card_rc.x + 10.0, card_rc.y + 6.0, text_w.max(20.0), (ch - meta_reserve).max(m.todo_line_h)),
+                            RectF::new(
+                                card_rc.x + 12.0,
+                                card_rc.y + 7.0,
+                                text_w.max(20.0),
+                                (ch - meta_reserve).max(m.todo_line_h),
+                            ),
                             p.text_primary,
                         );
                         draw_text(
                             ctx,
                             &item.formatted_time(),
                             &fmt_meta,
-                            RectF::new(card_rc.x + 10.0, card_rc.bottom() - meta_row_h - 4.0, (card_rc.w - 66.0).max(20.0), meta_row_h),
+                            RectF::new(
+                                card_rc.x + 12.0,
+                                card_rc.bottom() - meta_row_h - 5.0,
+                                (card_rc.w - 70.0).max(20.0),
+                                meta_row_h,
+                            ),
                             p.text_tertiary,
                         );
 
                         if is_hov {
                             let (rest_rc, del_rc) = card_action_rects(card_rc);
-                            let rest_hov = st.hovered_card_btn == Some(HistCardBtn::Restore);
-                            let del_hov = st.hovered_card_btn == Some(HistCardBtn::Delete);
+                            let rest_hov = hovered_card_btn == Some(HistCardBtn::Restore);
+                            let del_hov = hovered_card_btn == Some(HistCardBtn::Delete);
                             draw_icon_btn_bg(ctx, rest_rc, rest_hov, false, p);
                             draw_icon_restore(
                                 ctx,
@@ -437,20 +488,20 @@ fn render_history() {
             draw_thin_scrollbar(
                 ctx,
                 RectF::new(w - 8.0, vp.y, 7.0, vp.h),
-                st.scroll_offset,
+                scroll_offset,
                 content_h,
                 0.85,
                 p,
             );
 
-            draw_pill_button(
+            draw_hairline_separator(ctx, h - fh, w, p);
+            draw_danger_pill_button(
                 ctx,
                 gpu,
                 clear_rc,
                 "清空历史",
-                false,
-                st.hovered_clear,
-                st.items.is_empty(),
+                hovered_clear,
+                items.is_empty(),
                 p,
             );
             draw_resize_grip(ctx, gpu, w, h, p);
@@ -531,8 +582,9 @@ unsafe extern "system" fn hist_wnd_proc(
                 let grip = RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0);
                 cursor_resize = grip.contains(mx, my);
 
-                let new_close = close_btn_rect(st.width_dip).contains(mx, my);
-                let new_clear = clear_btn_rect(st.width_dip, st.height_dip).contains(mx, my);
+                let m = st.gpu.content_metrics();
+                let new_close = close_btn_rect(st.width_dip, m.title_bar_h).contains(mx, my);
+                let new_clear = clear_btn_rect(st.width_dip, st.height_dip, &m).contains(mx, my);
                 let (new_row, new_btn) = hit_test_history_row(st, mx, my);
                 if new_close != st.hovered_close
                     || new_clear != st.hovered_clear
@@ -587,15 +639,11 @@ unsafe extern "system" fn hist_wnd_proc(
         WM_LBUTTONDOWN => {
             enum ClickAction {
                 None,
+                FaultReadonly,
                 Close,
                 DragWindow,
                 StartResize,
-                Restore(
-                    Rc<JsonLinesStorage<RecycleBinItem>>,
-                    Vec<RecycleBinItem>,
-                    Rc<dyn Fn(RecycleBinItem)>,
-                    RecycleBinItem,
-                ),
+                Restore(Rc<dyn Fn(RecycleBinItem) -> bool>, RecycleBinItem, f32, f32),
                 DeleteOne(Rc<JsonLinesStorage<RecycleBinItem>>, Vec<RecycleBinItem>),
                 ConfirmClear,
             }
@@ -610,7 +658,8 @@ unsafe extern "system" fn hist_wnd_proc(
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
 
-                if close_btn_rect(st.width_dip).contains(mx, my) {
+                let m = st.gpu.content_metrics();
+                if close_btn_rect(st.width_dip, m.title_bar_h).contains(mx, my) {
                     return ClickAction::Close;
                 }
                 let grip = RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0);
@@ -618,9 +667,12 @@ unsafe extern "system" fn hist_wnd_proc(
                     st.resize.begin(st.width_dip, st.height_dip);
                     return ClickAction::StartResize;
                 }
-                if clear_btn_rect(st.width_dip, st.height_dip).contains(mx, my)
+                if clear_btn_rect(st.width_dip, st.height_dip, &m).contains(mx, my)
                     && !st.items.is_empty()
                 {
+                    if st.storage.has_read_fault() {
+                        return ClickAction::FaultReadonly;
+                    }
                     return ClickAction::ConfirmClear;
                 }
                 let (hit_row, hit_btn) = hit_test_history_row(st, mx, my);
@@ -629,20 +681,23 @@ unsafe extern "system" fn hist_wnd_proc(
                 {
                     match hit_btn {
                         Some(HistCardBtn::Restore) => {
-                            let restored = st.items.remove(row);
-                            clamp_scroll(st);
-                            let (next_row, next_btn) = hit_test_history_row(st, mx, my);
-                            st.hovered_row = next_row;
-                            st.hovered_card_btn = next_btn;
+                            if st.storage.has_read_fault() {
+                                return ClickAction::FaultReadonly;
+                            }
+                            let restored = st.items[row].clone();
                             return ClickAction::Restore(
-                                Rc::clone(&st.storage),
-                                st.items.clone(),
                                 Rc::clone(&st.on_restore),
                                 restored,
+                                mx,
+                                my,
                             );
                         }
                         Some(HistCardBtn::Delete) => {
+                            if st.storage.has_read_fault() {
+                                return ClickAction::FaultReadonly;
+                            }
                             st.items.remove(row);
+                            st.heights_dirty = true;
                             clamp_scroll(st);
                             let (next_row, next_btn) = hit_test_history_row(st, mx, my);
                             st.hovered_row = next_row;
@@ -655,22 +710,43 @@ unsafe extern "system" fn hist_wnd_proc(
                         None => {}
                     }
                 }
-                if my <= TITLE_H {
+                if my <= m.title_bar_h {
                     return ClickAction::DragWindow;
                 }
                 ClickAction::None
             });
 
             match action {
+                ClickAction::FaultReadonly => notify_storage_fault("recycle_bin.jsonl"),
                 ClickAction::Close => unsafe {
                     let _ = DestroyWindow(hwnd);
                 },
                 ClickAction::StartResize => set_window_capture(hwnd),
                 ClickAction::DragWindow => begin_caption_drag_and_clamp(hwnd),
-                ClickAction::Restore(storage, snap, cb, item) => {
-                    let _ = storage.save(&snap);
-                    cb(item);
-                    render_history();
+                ClickAction::Restore(cb, item, mx, my) => {
+                    // 先确保待办主窗写盘成功，再从回收站移除并落盘，防止目标故障时双边丢失
+                    let target_id = item.id.clone();
+                    if cb(item) {
+                        let save_job = HIST_STATE.with(|cell| {
+                            let Ok(mut guard) = cell.try_borrow_mut() else {
+                                return None;
+                            };
+                            let st = guard.as_mut()?;
+                            if let Some(pos) = st.items.iter().position(|it| it.id == target_id) {
+                                st.items.remove(pos);
+                                st.heights_dirty = true;
+                                clamp_scroll(st);
+                                let (next_row, next_btn) = hit_test_history_row(st, mx, my);
+                                st.hovered_row = next_row;
+                                st.hovered_card_btn = next_btn;
+                            }
+                            Some((Rc::clone(&st.storage), st.items.clone()))
+                        });
+                        if let Some((storage, snap)) = save_job {
+                            let _ = storage.save(&snap);
+                        }
+                        render_history();
+                    }
                 }
                 ClickAction::DeleteOne(storage, snap) => {
                     let _ = storage.save(&snap);
@@ -690,6 +766,8 @@ unsafe extern "system" fn hist_wnd_proc(
                             };
                             let st = guard.as_mut()?;
                             st.items.clear();
+                            st.cached_heights.clear();
+                            st.heights_dirty = false;
                             st.scroll_offset = 0.0;
                             st.hovered_row = None;
                             st.hovered_card_btn = None;
