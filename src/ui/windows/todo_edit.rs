@@ -46,8 +46,9 @@ use crate::ui::windows::window_shell::{
 const EDIT_CLASS: PCWSTR = w!("WinKit_TodoEditDialog_v3");
 const OUTER_PAD_X: f32 = H_PAD;
 const OUTER_PAD_TOP: f32 = 14.0;
-const OUTER_PAD_BOTTOM: f32 = 16.0;
+const OUTER_PAD_BOTTOM: f32 = 10.0;
 const HEADER_INPUT_GAP: f32 = 8.0;
+const HINT_GAP_TOP: f32 = 6.0;
 const INPUT_PAD_X: f32 = 10.0;
 const INPUT_PAD_Y: f32 = 7.0;
 const OWNER_SUPPRESS_AFTER_DBLCLK_MS: u64 = 220;
@@ -58,6 +59,14 @@ fn title_h_dip(m: ContentTypography) -> f32 {
 
 fn header_total_h_dip(m: ContentTypography) -> f32 {
     title_h_dip(m) + HEADER_INPUT_GAP
+}
+
+fn hint_h_dip(m: ContentTypography) -> f32 {
+    (m.meta_center_font + 4.0).round().max(14.0)
+}
+
+fn bottom_total_h_dip(m: ContentTypography) -> f32 {
+    HINT_GAP_TOP + hint_h_dip(m) + OUTER_PAD_BOTTOM
 }
 
 fn min_input_inner_dip(font_dip: f32) -> f32 {
@@ -179,7 +188,7 @@ pub fn open_todo_edit_dialog(
     let dpi = unsafe { GetDpiForWindow(owner_hwnd).max(96) };
     let scale = dpi as f32 / 96.0;
     let init_h_dip =
-        OUTER_PAD_TOP + header_h + (min_inner + INPUT_PAD_Y * 2.0) + OUTER_PAD_BOTTOM;
+        OUTER_PAD_TOP + header_h + (min_inner + INPUT_PAD_Y * 2.0) + bottom_total_h_dip(m);
     let w_px = (init_w_dip * scale).round() as i32;
     let h_px = (init_h_dip * scale).round() as i32;
 
@@ -212,7 +221,8 @@ pub fn open_todo_edit_dialog(
 
     let actual_dpi = unsafe { GetDpiForWindow(hwnd).max(96) };
     let actual_scale = actual_dpi as f32 / 96.0;
-    let input_frame_dip = compute_input_frame_dip(init_w_dip, init_h_dip, header_h, min_inner);
+    let input_frame_dip =
+        compute_input_frame_dip(init_w_dip, init_h_dip, header_h, bottom_total_h_dip(m), min_inner);
     let inner_px = compute_inner_rect_px(input_frame_dip, actual_scale);
 
     let Ok(mut rich) = WindowlessRichEdit::new(
@@ -254,8 +264,13 @@ pub fn open_todo_edit_dialog(
 
     let (target_h_dip, fits_without_scroll) = measure_desired_dialog_height_dip(&state);
     state.height_dip = target_h_dip;
-    state.input_frame_dip =
-        compute_input_frame_dip(state.width_dip, target_h_dip, header_h, min_inner);
+    state.input_frame_dip = compute_input_frame_dip(
+        state.width_dip,
+        target_h_dip,
+        header_h,
+        bottom_total_h_dip(m),
+        min_inner,
+    );
     let new_w_px = (state.width_dip * actual_scale).round() as i32;
     let new_h_px = (target_h_dip * actual_scale).round() as i32;
     let (cx, cy) = compute_center_over_owner(owner_hwnd, new_w_px, new_h_px);
@@ -336,6 +351,7 @@ pub fn update_todo_edit_theme(palette: ThemePalette) {
                 st.width_dip,
                 st.height_dip,
                 header_total_h_dip(m),
+                bottom_total_h_dip(m),
                 min_inner,
             );
             let rc = compute_inner_rect_px(st.input_frame_dip, scale);
@@ -378,11 +394,12 @@ fn compute_input_frame_dip(
     dialog_w_dip: f32,
     dialog_h_dip: f32,
     header_h_dip: f32,
+    bottom_h_dip: f32,
     min_inner_dip: f32,
 ) -> RectF {
     let top = OUTER_PAD_TOP + header_h_dip;
     let min_frame_h = min_inner_dip + INPUT_PAD_Y * 2.0;
-    let h = (dialog_h_dip - top - OUTER_PAD_BOTTOM).max(min_frame_h);
+    let h = (dialog_h_dip - top - bottom_h_dip).max(min_frame_h);
     RectF::new(OUTER_PAD_X, top, dialog_w_dip - OUTER_PAD_X * 2.0, h)
 }
 
@@ -419,7 +436,7 @@ fn measure_desired_dialog_height_dip(state: &EditDialogState) -> (f32, bool) {
     let nat_dip = raw_nat_dip.clamp(min_inner, max_inner);
     let input_h_dip = nat_dip + INPUT_PAD_Y * 2.0;
     (
-        OUTER_PAD_TOP + header_h + input_h_dip + OUTER_PAD_BOTTOM,
+        OUTER_PAD_TOP + header_h + input_h_dip + bottom_total_h_dip(m),
         fits_without_scroll,
     )
 }
@@ -440,8 +457,13 @@ fn sync_adaptive_height_outside_borrow() {
         st.height_dip = desired_h;
         let m = st.gpu.content_metrics();
         let min_inner = min_input_inner_dip(m.edit_font);
-        st.input_frame_dip =
-            compute_input_frame_dip(st.width_dip, desired_h, header_total_h_dip(m), min_inner);
+        st.input_frame_dip = compute_input_frame_dip(
+            st.width_dip,
+            desired_h,
+            header_total_h_dip(m),
+            bottom_total_h_dip(m),
+            min_inner,
+        );
         let scale = st.dpi as f32 / 96.0;
         let inner_px = compute_inner_rect_px(st.input_frame_dip, scale);
         st.rich.set_bounds_and_theme(inner_px, st.dpi, st.palette.is_dark);
@@ -560,6 +582,23 @@ fn render_edit() {
             draw_input_frame(ctx, frame, focused, false, p);
             let caret_col = if p.is_dark { p.accent_text } else { p.brand };
             rich.draw_d2d(ctx, caret_col);
+
+            // 底部极简快捷键提示行（低对比度辅助信息）
+            let fmt_hint = gpu.fmt_meta_center();
+            let mut hint_col = p.text_tertiary;
+            hint_col.a *= 0.85;
+            draw_text(
+                ctx,
+                "Enter 保存   Shift+Enter 换行   Esc 取消",
+                &fmt_hint,
+                RectF::new(
+                    OUTER_PAD_X,
+                    frame.bottom() + HINT_GAP_TOP,
+                    (w_dip - OUTER_PAD_X * 2.0).max(80.0),
+                    hint_h_dip(m),
+                ),
+                hint_col,
+            );
         });
     });
 }
@@ -1016,6 +1055,7 @@ unsafe extern "system" fn edit_wnd_proc(
                     st.width_dip,
                     desired_h,
                     header_total_h_dip(m),
+                    bottom_total_h_dip(m),
                     min_inner,
                 );
                 let inner_px = compute_inner_rect_px(st.input_frame_dip, scale);

@@ -8,10 +8,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT,
 };
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -20,10 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetWindowRect, HWND_TOPMOST, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_APP, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SYSCHAR, WM_SYSKEYDOWN, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -42,13 +43,14 @@ use crate::storage::paths::AppPaths;
 use crate::ui::backdrop::apply_window_backdrop;
 use crate::ui::gpu::SharedGpu;
 use crate::ui::surface::WindowSurface;
-use crate::ui::tokens::{H_PAD, RADIUS_CONTROL, RADIUS_WINDOW, draw_icon_edit};
+use crate::ui::tokens::{EmptyGlyph, H_PAD, RADIUS_CONTROL, RADIUS_WINDOW, draw_icon_edit};
 use crate::ui::widgets::{
-    RectF, draw_hairline_separator, draw_icon_btn_bg, draw_quick_pick_index, draw_row_highlight,
-    draw_text, draw_thin_scrollbar, draw_window_shell,
+    RectF, draw_empty_state, draw_hairline_separator, draw_icon_btn_bg, draw_quick_pick_index,
+    draw_row_highlight, draw_selection_pill, draw_text, draw_thin_scrollbar, draw_window_shell,
 };
 use crate::ui::windows::window_shell::{
-    apply_wm_dpichanged, paint_window, register_window_class, track_mouse_leave,
+    apply_wm_dpichanged, paint_window, register_window_class, release_window_capture,
+    set_window_capture, track_mouse_leave,
 };
 
 const PHRASE_CLASS: PCWSTR = w!("WinKit_QuickPhraseWindow_v3");
@@ -72,7 +74,7 @@ fn desired_window_height_dip(
 ) -> f32 {
     let warn_h = if has_format_error { WARN_H } else { 0.0 };
     let list_h = if item_count == 0 {
-        42.0
+        96.0
     } else {
         (item_count as f32 * row_h).min(MAX_LIST_H)
     };
@@ -109,6 +111,7 @@ struct QuickPhraseState {
     selected_idx: usize,
     hovered_idx: Option<usize>,
     hovered_edit_btn: bool,
+    pressed_edit_btn: bool,
     scroll_offset: f32,
 }
 
@@ -173,6 +176,7 @@ pub fn init_quick_phrase_window(
         selected_idx: 0,
         hovered_idx: None,
         hovered_edit_btn: false,
+        pressed_edit_btn: false,
         scroll_offset: 0.0,
     };
     reload_phrases(&mut state);
@@ -202,6 +206,7 @@ pub fn show_quick_phrase_near_caret(target_hwnd: HWND) {
         st.selected_idx = 0;
         st.hovered_idx = None;
         st.hovered_edit_btn = false;
+        st.pressed_edit_btn = false;
         st.scroll_offset = 0.0;
 
         let m = st.gpu.content_metrics();
@@ -250,6 +255,7 @@ pub fn hide_quick_phrase_window(restore_focus: bool) {
             return None;
         }
         st.is_visible = false;
+        st.pressed_edit_btn = false;
         if let Some(surf) = st.surface.as_mut() {
             surf.release_buffers(&st.gpu);
         }
@@ -493,12 +499,13 @@ fn render_phrases() {
                 RectF::new(H_PAD, 0.0, (w - H_PAD * 2.0 - 28.0).max(60.0), hdr_h),
                 p.text_primary,
             );
-            draw_icon_btn_bg(ctx, edit_rc, st.hovered_edit_btn, false, p);
+            let edit_prs = st.pressed_edit_btn && st.hovered_edit_btn;
+            draw_icon_btn_bg(ctx, edit_rc, st.hovered_edit_btn, edit_prs, false, p);
             draw_icon_edit(
                 ctx,
                 &gpu.round_stroke,
                 edit_rc.cx(),
-                edit_rc.cy(),
+                edit_rc.cy() + if edit_prs { 0.5 } else { 0.0 },
                 if st.hovered_edit_btn {
                     p.accent_text
                 } else {
@@ -535,13 +542,14 @@ fn render_phrases() {
                 ctx.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
             if st.items.is_empty() {
-                let fmt_empty = gpu.fmt_meta_center();
-                draw_text(
+                draw_empty_state(
                     ctx,
+                    gpu,
+                    vp,
+                    EmptyGlyph::Phrase,
                     "暂无常用短语",
-                    &fmt_empty,
-                    RectF::new(H_PAD, vp.y + 8.0, w - H_PAD * 2.0, 24.0),
-                    p.text_tertiary,
+                    Some("点击右上角编辑按钮添加短语"),
+                    p,
                 );
             } else {
                 let fmt_single = gpu.fmt_todo_single();
@@ -550,16 +558,17 @@ fn render_phrases() {
                     if y + row_h >= vp.y && y <= vp.bottom() {
                         let is_hov = st.hovered_idx == Some(i);
                         let is_sel = st.selected_idx == i;
+                        let row_rc =
+                            RectF::new(H_PAD - 6.0, y + 1.0, w - (H_PAD - 6.0) * 2.0, row_h - 2.0);
                         if is_hov || is_sel {
-                            draw_row_highlight(
-                                ctx,
-                                RectF::new(H_PAD - 6.0, y + 1.0, w - (H_PAD - 6.0) * 2.0, row_h - 2.0),
-                                is_sel && !is_hov,
-                                p,
-                            );
+                            draw_row_highlight(ctx, row_rc, is_sel && !is_hov, p);
                         }
-                        draw_quick_pick_index(ctx, gpu, H_PAD, y, row_h, i, p);
-                        let text_x = H_PAD + m.index_col_w;
+                        if is_sel {
+                            draw_selection_pill(ctx, row_rc, p);
+                        }
+                        let idx_x = H_PAD + 2.0;
+                        draw_quick_pick_index(ctx, gpu, idx_x, y, row_h, i, is_sel || is_hov, p);
+                        let text_x = idx_x + m.index_col_w;
                         let text_w = (w - H_PAD - text_x).max(30.0);
                         draw_text(
                             ctx,
@@ -692,6 +701,11 @@ unsafe extern "system" fn phrase_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
+            let mut client_pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let pt_ok = unsafe { ScreenToClient(hwnd, &mut client_pt).as_bool() };
             PHRASE_STATE.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut()
                     && let Some(st) = guard.as_mut()
@@ -700,6 +714,11 @@ unsafe extern "system" fn phrase_wnd_proc(
                     let row_h = phrase_row_h(&st.gpu);
                     let max_s = (st.items.len() as f32 * row_h - vp.h).max(0.0);
                     st.scroll_offset = (st.scroll_offset - delta * 0.35).clamp(0.0, max_s);
+                    if pt_ok {
+                        let s = st.dpi as f32 / 96.0;
+                        st.hovered_idx =
+                            hit_test_phrase_row(st, client_pt.x as f32 / s, client_pt.y as f32 / s);
+                    }
                 }
             });
             render_phrases();
@@ -752,14 +771,14 @@ unsafe extern "system" fn phrase_wnd_proc(
         WM_LBUTTONDOWN => {
             enum ClickAct {
                 None,
-                EditFile,
+                PressEdit,
                 Pick(usize),
             }
             let act = PHRASE_STATE.with(|cell| {
-                let Ok(guard) = cell.try_borrow() else {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
                     return ClickAct::None;
                 };
-                let Some(st) = guard.as_ref() else {
+                let Some(st) = guard.as_mut() else {
                     return ClickAct::None;
                 };
                 let scale = st.dpi as f32 / 96.0;
@@ -767,7 +786,9 @@ unsafe extern "system" fn phrase_wnd_proc(
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
                 let hdr_h = phrase_header_h(&st.gpu);
                 if edit_btn_rect(st.width_dip, hdr_h).contains(mx, my) {
-                    return ClickAct::EditFile;
+                    st.hovered_edit_btn = true;
+                    st.pressed_edit_btn = true;
+                    return ClickAct::PressEdit;
                 }
                 if let Some(i) = hit_test_phrase_row(st, mx, my) {
                     return ClickAct::Pick(i);
@@ -775,9 +796,58 @@ unsafe extern "system" fn phrase_wnd_proc(
                 ClickAct::None
             });
             match act {
-                ClickAct::EditFile => open_phrases_in_notepad(),
+                ClickAct::PressEdit => {
+                    set_window_capture(hwnd);
+                    render_phrases();
+                }
                 ClickAct::Pick(i) => select_and_paste_phrase(i, true),
                 ClickAct::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (was_pressed, open_edit) = PHRASE_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return (false, false);
+                };
+                let Some(st) = guard.as_mut() else {
+                    return (false, false);
+                };
+                if !st.pressed_edit_btn {
+                    return (false, false);
+                }
+                st.pressed_edit_btn = false;
+                let scale = st.dpi as f32 / 96.0;
+                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let hdr_h = phrase_header_h(&st.gpu);
+                (true, edit_btn_rect(st.width_dip, hdr_h).contains(mx, my))
+            });
+            if was_pressed {
+                release_window_capture();
+                if open_edit {
+                    open_phrases_in_notepad();
+                } else {
+                    render_phrases();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let need_draw = PHRASE_STATE.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        g.as_mut().map(|st| {
+                            let was = st.pressed_edit_btn;
+                            st.pressed_edit_btn = false;
+                            was
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+            if need_draw {
+                render_phrases();
             }
             LRESULT(0)
         }

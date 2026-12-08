@@ -26,11 +26,16 @@ pub fn argb_u8(a: u8, r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     rgba(r, g, b, f32::from(a) / 255.0)
 }
 
-/// 感知亮度公式判定深浅色：`(R * 299 + G * 587 + B * 114) / 1000 < 130`。
+/// 将系统强调色以极低权重柔和混入中性基底（模拟 Windows 11 Mica 微妙染色，避免整窗高饱和刺眼）。
 #[inline]
-pub fn is_dark_by_luminance(r: u8, g: u8, b: u8) -> bool {
-    let lum = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
-    lum < 130
+pub fn blend_mica_tint(neutral: (u8, u8, u8), accent: (u8, u8, u8), weight: f32) -> (u8, u8, u8) {
+    let w = weight.clamp(0.0, 1.0);
+    let mix = |n: u8, a: u8| -> u8 {
+        (f32::from(n) * (1.0 - w) + f32::from(a) * w)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (mix(neutral.0, accent.0), mix(neutral.1, accent.1), mix(neutral.2, accent.2))
 }
 
 /// 窗口纯半透明背景不透明度曲线（对齐 v2 `ThemeManager`：`alpha = clamp(floor(240 * opacity / 100), 30, 255) / 255`）。
@@ -45,16 +50,18 @@ pub fn compute_window_bg_alpha(window_opacity: i32) -> f32 {
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub is_dark: bool,
-    pub base_rgb: (u8, u8, u8),
     pub window_bg: D2D1_COLOR_F,
     pub window_border: D2D1_COLOR_F,
+    pub window_top_highlight: D2D1_COLOR_F,
     pub text_primary: D2D1_COLOR_F,
     pub text_secondary: D2D1_COLOR_F,
     pub text_tertiary: D2D1_COLOR_F,
     pub text_placeholder: D2D1_COLOR_F,
     pub text_on_brand: D2D1_COLOR_F,
+    pub text_on_danger: D2D1_COLOR_F,
     pub item_hover: D2D1_COLOR_F,
     pub item_selected: D2D1_COLOR_F,
+    pub item_pressed: D2D1_COLOR_F,
     pub input_bg: D2D1_COLOR_F,
     pub input_border: D2D1_COLOR_F,
     pub input_focus_border: D2D1_COLOR_F,
@@ -62,13 +69,17 @@ pub struct ThemePalette {
     pub control_hover_bg: D2D1_COLOR_F,
     pub control_border: D2D1_COLOR_F,
     pub control_hover_border: D2D1_COLOR_F,
+    pub control_bottom_border: D2D1_COLOR_F,
     pub focus_fill: D2D1_COLOR_F,
     pub card_bg: D2D1_COLOR_F,
     pub card_border: D2D1_COLOR_F,
+    pub card_divider: D2D1_COLOR_F,
     pub dropdown_bg: D2D1_COLOR_F,
     pub separator: D2D1_COLOR_F,
     pub btn_hover: D2D1_COLOR_F,
     pub btn_pressed: D2D1_COLOR_F,
+    pub toggle_off_border: D2D1_COLOR_F,
+    pub toggle_off_knob: D2D1_COLOR_F,
     pub scrollbar_thumb: D2D1_COLOR_F,
     pub topmost_accent_line: D2D1_COLOR_F,
     pub brand: D2D1_COLOR_F,
@@ -76,6 +87,7 @@ pub struct ThemePalette {
     pub brand_pressed: D2D1_COLOR_F,
     pub accent_text: D2D1_COLOR_F,
     pub danger_hover: D2D1_COLOR_F,
+    pub danger_pressed: D2D1_COLOR_F,
     pub danger_soft_bg: D2D1_COLOR_F,
     pub danger_border: D2D1_COLOR_F,
     pub error_text: D2D1_COLOR_F,
@@ -98,37 +110,44 @@ impl ThemePalette {
         if is_dark {
             Self {
                 is_dark: true,
-                base_rgb,
                 window_bg,
-                window_border: rgba(255, 255, 255, 0.16),
-                text_primary: argb_u8(255, 245, 245, 245),
-                text_secondary: argb_u8(255, 168, 168, 168),
-                text_tertiary: argb_u8(255, 130, 130, 130),
-                text_placeholder: argb_u8(102, 255, 255, 255),
-                text_on_brand: rgba(255, 255, 255, 1.0),
-                item_hover: argb_u8(30, 255, 255, 255),
-                item_selected: argb_u8(46, 255, 255, 255),
-                input_bg: rgba(255, 255, 255, 0.105),
-                input_border: rgba(255, 255, 255, 0.16),
-                input_focus_border: rgba(96, 165, 250, 0.85),
-                control_bg: rgba(255, 255, 255, 0.11),
-                control_hover_bg: rgba(255, 255, 255, 0.17),
-                control_border: rgba(255, 255, 255, 0.16),
-                control_hover_border: rgba(255, 255, 255, 0.28),
-                focus_fill: rgba(96, 165, 250, 0.12),
-                card_bg: rgba(255, 255, 255, 0.065),
-                card_border: rgba(255, 255, 255, 0.10),
-                dropdown_bg: rgba(38, 40, 46, 0.98),
-                separator: argb_u8(35, 255, 255, 255),
-                btn_hover: argb_u8(35, 255, 255, 255),
-                btn_pressed: argb_u8(50, 255, 255, 255),
-                scrollbar_thumb: argb_u8(77, 255, 255, 255),
-                topmost_accent_line: argb_u8(220, 96, 165, 250),
-                brand: rgba(42, 92, 184, 1.0),
-                brand_hover: rgba(58, 109, 200, 1.0),
-                brand_pressed: rgba(31, 74, 160, 1.0),
-                accent_text: rgba(96, 165, 250, 1.0),
-                danger_hover: rgba(232, 65, 65, 0.85),
+                window_border: rgba(255, 255, 255, 0.12),
+                window_top_highlight: rgba(255, 255, 255, 0.22),
+                text_primary: argb_u8(255, 245, 246, 248),
+                text_secondary: argb_u8(255, 174, 180, 190),
+                text_tertiary: argb_u8(255, 125, 131, 142),
+                text_placeholder: rgba(255, 255, 255, 0.44),
+                text_on_brand: rgba(11, 21, 32, 1.0),
+                text_on_danger: rgba(255, 255, 255, 1.0),
+                item_hover: rgba(255, 255, 255, 0.06),
+                item_selected: rgba(255, 255, 255, 0.105),
+                item_pressed: rgba(255, 255, 255, 0.135),
+                input_bg: rgba(255, 255, 255, 0.065),
+                input_border: rgba(255, 255, 255, 0.11),
+                input_focus_border: rgba(76, 194, 255, 0.56),
+                control_bg: rgba(255, 255, 255, 0.07),
+                control_hover_bg: rgba(255, 255, 255, 0.11),
+                control_border: rgba(255, 255, 255, 0.11),
+                control_hover_border: rgba(255, 255, 255, 0.21),
+                control_bottom_border: rgba(0, 0, 0, 0.36),
+                focus_fill: rgba(76, 194, 255, 0.11),
+                card_bg: rgba(255, 255, 255, 0.052),
+                card_border: rgba(255, 255, 255, 0.088),
+                card_divider: rgba(255, 255, 255, 0.06),
+                dropdown_bg: rgba(40, 43, 49, 0.98),
+                separator: rgba(255, 255, 255, 0.085),
+                btn_hover: rgba(255, 255, 255, 0.09),
+                btn_pressed: rgba(255, 255, 255, 0.16),
+                toggle_off_border: rgba(255, 255, 255, 0.48),
+                toggle_off_knob: rgba(255, 255, 255, 0.78),
+                scrollbar_thumb: argb_u8(84, 255, 255, 255),
+                topmost_accent_line: rgba(76, 194, 255, 0.88),
+                brand: rgba(76, 194, 255, 1.0),
+                brand_hover: rgba(102, 204, 255, 1.0),
+                brand_pressed: rgba(56, 174, 236, 1.0),
+                accent_text: rgba(96, 205, 255, 1.0),
+                danger_hover: rgba(224, 62, 62, 0.92),
+                danger_pressed: rgba(190, 42, 42, 0.96),
                 danger_soft_bg: rgba(239, 68, 68, 0.16),
                 danger_border: rgba(248, 113, 113, 0.55),
                 error_text: rgba(248, 113, 113, 1.0),
@@ -138,37 +157,44 @@ impl ThemePalette {
         } else {
             Self {
                 is_dark: false,
-                base_rgb,
                 window_bg,
                 window_border: rgba(0, 0, 0, 0.11),
-                text_primary: argb_u8(255, 34, 34, 34),
-                text_secondary: argb_u8(255, 102, 102, 102),
-                text_tertiary: argb_u8(255, 153, 153, 153),
-                text_placeholder: argb_u8(136, 0, 0, 0),
+                window_top_highlight: rgba(255, 255, 255, 0.68),
+                text_primary: argb_u8(255, 26, 26, 26),
+                text_secondary: argb_u8(255, 92, 95, 102),
+                text_tertiary: argb_u8(255, 132, 137, 146),
+                text_placeholder: rgba(0, 0, 0, 0.46),
                 text_on_brand: rgba(255, 255, 255, 1.0),
-                item_hover: argb_u8(20, 0, 0, 0),
-                item_selected: argb_u8(26, 0, 0, 0),
-                input_bg: rgba(255, 255, 255, 0.96),
-                input_border: rgba(0, 0, 0, 0.14),
-                input_focus_border: rgba(42, 92, 184, 0.72),
-                control_bg: rgba(255, 255, 255, 0.96),
-                control_hover_bg: rgba(242, 245, 250, 1.0),
-                control_border: rgba(0, 0, 0, 0.14),
-                control_hover_border: rgba(0, 0, 0, 0.24),
-                focus_fill: rgba(42, 92, 184, 0.07),
-                card_bg: rgba(255, 255, 255, 0.68),
-                card_border: rgba(0, 0, 0, 0.085),
-                dropdown_bg: rgba(252, 252, 253, 0.98),
-                separator: argb_u8(18, 0, 0, 0),
-                btn_hover: argb_u8(20, 0, 0, 0),
-                btn_pressed: argb_u8(35, 0, 0, 0),
-                scrollbar_thumb: argb_u8(77, 0, 0, 0),
-                topmost_accent_line: argb_u8(200, 37, 99, 235),
-                brand: rgba(42, 92, 184, 1.0),
-                brand_hover: rgba(58, 109, 200, 1.0),
-                brand_pressed: rgba(31, 74, 160, 1.0),
-                accent_text: rgba(42, 117, 211, 1.0),
-                danger_hover: rgba(220, 38, 38, 0.85),
+                text_on_danger: rgba(255, 255, 255, 1.0),
+                item_hover: rgba(0, 0, 0, 0.045),
+                item_selected: rgba(0, 0, 0, 0.075),
+                item_pressed: rgba(0, 0, 0, 0.095),
+                input_bg: rgba(255, 255, 255, 0.88),
+                input_border: rgba(0, 0, 0, 0.10),
+                input_focus_border: rgba(0, 103, 192, 0.52),
+                control_bg: rgba(255, 255, 255, 0.86),
+                control_hover_bg: rgba(249, 250, 252, 0.98),
+                control_border: rgba(0, 0, 0, 0.09),
+                control_hover_border: rgba(0, 0, 0, 0.17),
+                control_bottom_border: rgba(0, 0, 0, 0.22),
+                focus_fill: rgba(0, 103, 192, 0.07),
+                card_bg: rgba(255, 255, 255, 0.72),
+                card_border: rgba(0, 0, 0, 0.078),
+                card_divider: rgba(0, 0, 0, 0.055),
+                dropdown_bg: rgba(252, 252, 254, 0.98),
+                separator: rgba(0, 0, 0, 0.07),
+                btn_hover: rgba(0, 0, 0, 0.055),
+                btn_pressed: rgba(0, 0, 0, 0.105),
+                toggle_off_border: rgba(0, 0, 0, 0.46),
+                toggle_off_knob: rgba(0, 0, 0, 0.62),
+                scrollbar_thumb: argb_u8(84, 0, 0, 0),
+                topmost_accent_line: rgba(0, 103, 192, 0.85),
+                brand: rgba(0, 103, 192, 1.0),
+                brand_hover: rgba(18, 118, 204, 1.0),
+                brand_pressed: rgba(0, 86, 162, 1.0),
+                accent_text: rgba(0, 95, 184, 1.0),
+                danger_hover: rgba(216, 44, 44, 0.90),
+                danger_pressed: rgba(185, 28, 28, 0.96),
                 danger_soft_bg: rgba(220, 38, 38, 0.08),
                 danger_border: rgba(220, 38, 38, 0.45),
                 error_text: rgba(220, 38, 38, 1.0),
@@ -202,14 +228,18 @@ fn read_hkcu_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
 }
 
 fn resolve_base_color_and_darkness(theme_mode: &str) -> ((u8, u8, u8), bool) {
+    const LIGHT_NEUTRAL: (u8, u8, u8) = (245, 246, 248);
+    const DARK_NEUTRAL: (u8, u8, u8) = (30, 32, 36);
+
     match theme_mode {
-        "Light" => ((245, 245, 245), false),
-        "Dark" => ((32, 32, 32), true),
+        "Light" => (LIGHT_NEUTRAL, false),
+        "Dark" => (DARK_NEUTRAL, true),
         _ => {
             let personalize =
                 w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
             let sys_light = read_hkcu_dword(personalize, w!("SystemUsesLightTheme")) == Some(1);
             let color_prev = read_hkcu_dword(personalize, w!("ColorPrevalence")) == Some(1);
+            let neutral = if sys_light { LIGHT_NEUTRAL } else { DARK_NEUTRAL };
 
             if color_prev
                 && let Some(dwm_col) = read_hkcu_dword(
@@ -220,14 +250,11 @@ fn resolve_base_color_and_darkness(theme_mode: &str) -> ((u8, u8, u8), bool) {
                 let r = ((dwm_col >> 16) & 0xFF) as u8;
                 let g = ((dwm_col >> 8) & 0xFF) as u8;
                 let b = (dwm_col & 0xFF) as u8;
-                return ((r, g, b), is_dark_by_luminance(r, g, b));
+                let tinted = blend_mica_tint(neutral, (r, g, b), 0.08);
+                return (tinted, !sys_light);
             }
 
-            if sys_light {
-                ((243, 243, 243), false)
-            } else {
-                ((32, 32, 32), true)
-            }
+            (neutral, !sys_light)
         }
     }
 }
@@ -350,19 +377,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn luminance_threshold_matches_130_contract() {
-        assert!(is_dark_by_luminance(32, 32, 32));
-        assert!(is_dark_by_luminance(42, 92, 184));
-        assert!(!is_dark_by_luminance(245, 245, 245));
-        assert!(is_dark_by_luminance(129, 129, 129));
-        assert!(!is_dark_by_luminance(130, 130, 130));
-    }
-
-    #[test]
     fn window_bg_alpha_follows_translucent_curve() {
         assert!((compute_window_bg_alpha(100) - 240.0 / 255.0).abs() < 1e-5);
         assert!((compute_window_bg_alpha(80) - 192.0 / 255.0).abs() < 1e-5);
         assert!((compute_window_bg_alpha(40) - 96.0 / 255.0).abs() < 1e-5);
         assert!((compute_window_bg_alpha(10) - 96.0 / 255.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mica_tint_keeps_neutral_darkness_and_subtle_saturation() {
+        let dark_red = blend_mica_tint((30, 32, 36), (235, 30, 30), 0.08);
+        assert!(dark_red.0 > 30 && dark_red.0 < 52);
+        assert!(dark_red.1 < 40 && dark_red.2 < 40);
+
+        let light_blue = blend_mica_tint((245, 246, 248), (0, 103, 192), 0.08);
+        assert!(light_blue.0 > 220 && light_blue.1 > 230 && light_blue.2 > 235);
     }
 }

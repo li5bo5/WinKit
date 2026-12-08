@@ -5,14 +5,15 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, IDC_SIZENWSE, LoadCursorW, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowPos,
-    ShowWindow, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WS_EX_NOREDIRECTIONBITMAP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, IDC_ARROW, IDC_SIZENWSE,
+    LoadCursorW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -25,10 +26,11 @@ use crate::storage::jsonl::JsonLinesStorage;
 use crate::ui::backdrop::apply_window_backdrop;
 use crate::ui::gpu::{ContentTypography, SharedGpu};
 use crate::ui::surface::WindowSurface;
-use crate::ui::tokens::{H_PAD, RADIUS_WINDOW, draw_icon_close, draw_icon_restore};
+use crate::ui::tokens::{EmptyGlyph, H_PAD, RADIUS_WINDOW, draw_icon_close, draw_icon_restore};
 use crate::ui::widgets::{
-    RectF, draw_card, draw_danger_pill_button, draw_hairline_separator, draw_icon_btn_bg,
-    draw_resize_grip, draw_text, draw_thin_scrollbar, draw_window_shell,
+    RectF, draw_card_interactive, draw_danger_pill_button, draw_empty_state,
+    draw_hairline_separator, draw_icon_btn_bg, draw_resize_grip, draw_text, draw_thin_scrollbar,
+    draw_window_shell,
 };
 use crate::ui::windows::window_shell::{
     ResizeSession, apply_wm_dpichanged, begin_caption_drag_and_clamp, center_rect_on_primary_px,
@@ -57,6 +59,13 @@ enum HistCardBtn {
     Delete,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistPressed {
+    Close,
+    Clear,
+    CardBtn(usize, HistCardBtn),
+}
+
 struct HistoryState {
     hwnd: HWND,
     dpi: u32,
@@ -76,6 +85,7 @@ struct HistoryState {
     hovered_card_btn: Option<HistCardBtn>,
     hovered_close: bool,
     hovered_clear: bool,
+    pressed: Option<HistPressed>,
     resize: ResizeSession,
     on_restore: Rc<dyn Fn(RecycleBinItem) -> bool>,
 }
@@ -171,6 +181,7 @@ pub fn show_todo_history_window(
         hovered_card_btn: None,
         hovered_close: false,
         hovered_clear: false,
+        pressed: None,
         resize: ResizeSession::new(),
         on_restore,
     };
@@ -190,19 +201,23 @@ pub fn show_todo_history_window(
 
 /// 同步刷新已打开历史窗口的数据或主题。
 pub fn refresh_todo_history_if_open(palette: Option<ThemePalette>) {
-    let hwnd = HIST_STATE.with(|cell| {
+    let info = HIST_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(st) = guard.as_mut()
         {
             if let Some(p) = palette {
                 st.palette = p;
             }
+            let had_press = st.pressed.is_some();
             reload_and_prune_items(st);
-            return Some((st.hwnd, st.palette.is_dark));
+            return Some((st.hwnd, st.palette.is_dark, had_press));
         }
         None
     });
-    if let Some((hwnd, is_dark)) = hwnd {
+    if let Some((hwnd, is_dark, had_press)) = info {
+        if had_press {
+            release_window_capture();
+        }
         if palette.is_some() {
             apply_window_backdrop(hwnd, is_dark);
         }
@@ -236,6 +251,9 @@ fn reload_and_prune_items(st: &mut HistoryState) {
     });
     st.items = loaded;
     st.heights_dirty = true;
+    st.pressed = None;
+    st.hovered_row = None;
+    st.hovered_card_btn = None;
     clamp_scroll(st);
 }
 
@@ -273,6 +291,18 @@ fn hit_test_history_row(
         y += ch + 6.0;
     }
     (None, None)
+}
+
+fn sync_hover_from_cursor(st: &mut HistoryState) {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(st.hwnd, &mut pt).as_bool() } {
+        let scale = st.dpi as f32 / 96.0;
+        let mx = pt.x as f32 / scale;
+        let my = pt.y as f32 / scale;
+        let (row, btn) = hit_test_history_row(st, mx, my);
+        st.hovered_row = row;
+        st.hovered_card_btn = btn;
+    }
 }
 
 fn list_viewport(w_dip: f32, h_dip: f32, m: &ContentTypography) -> RectF {
@@ -360,6 +390,7 @@ fn render_history() {
         let hovered_card_btn = st.hovered_card_btn;
         let hovered_close = st.hovered_close;
         let hovered_clear = st.hovered_clear;
+        let pressed = st.pressed;
         let scroll_offset = st.scroll_offset;
         let w = st.width_dip;
         let h = st.height_dip;
@@ -370,7 +401,6 @@ fn render_history() {
 
             let fmt_title = gpu.fmt_title();
             let fmt_meta = gpu.fmt_meta();
-            let fmt_meta_center = gpu.fmt_meta_center();
             let fmt_todo = gpu.fmt_todo_wrap();
             let meta_reserve = (m.meta_font + 16.0).round();
             let meta_row_h = (m.meta_font + 4.0).round();
@@ -382,15 +412,16 @@ fn render_history() {
                 RectF::new(H_PAD, 0.0, w - H_PAD * 2.0 - 34.0, m.title_bar_h),
                 p.text_primary,
             );
-            draw_icon_btn_bg(ctx, close_rc, hovered_close, true, p);
+            let close_prs = pressed == Some(HistPressed::Close) && hovered_close;
+            draw_icon_btn_bg(ctx, close_rc, hovered_close, close_prs, true, p);
             draw_icon_close(
                 ctx,
                 &gpu.round_stroke,
                 close_rc.cx(),
-                close_rc.cy(),
+                close_rc.cy() + if close_prs { 0.5 } else { 0.0 },
                 4.2,
                 if hovered_close {
-                    p.text_on_brand
+                    p.text_on_danger
                 } else {
                     p.text_secondary
                 },
@@ -409,12 +440,14 @@ fn render_history() {
                 ctx.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
             if items.is_empty() {
-                draw_text(
+                draw_empty_state(
                     ctx,
+                    gpu,
+                    vp,
+                    EmptyGlyph::History,
                     "暂无历史记录",
-                    &fmt_meta_center,
-                    RectF::new(H_PAD, vp.y + vp.h * 0.38, w - H_PAD * 2.0, 24.0),
-                    p.text_tertiary,
+                    Some("已删除的待办会暂存于此便于还原"),
+                    p,
                 );
             } else {
                 let mut y = vp.y - scroll_offset;
@@ -422,10 +455,12 @@ fn render_history() {
                     let ch = heights[i];
                     if y + ch >= vp.y && y <= vp.bottom() {
                         let card_rc = RectF::new(H_PAD, y, w - H_PAD * 2.0, ch);
-                        draw_card(ctx, card_rc, p);
-
                         let is_hov = hovered_row == Some(i);
-                        let text_w = card_rc.w - if is_hov { 70.0 } else { 24.0 };
+                        let row_has_press = matches!(pressed, Some(HistPressed::CardBtn(r, _)) if r == i);
+                        let show_actions = is_hov || row_has_press;
+                        draw_card_interactive(ctx, card_rc, show_actions, p);
+
+                        let text_w = card_rc.w - if show_actions { 70.0 } else { 24.0 };
                         draw_text(
                             ctx,
                             &item.title,
@@ -451,27 +486,37 @@ fn render_history() {
                             p.text_tertiary,
                         );
 
-                        if is_hov {
+                        if show_actions {
                             let (rest_rc, del_rc) = card_action_rects(card_rc);
-                            let rest_hov = hovered_card_btn == Some(HistCardBtn::Restore);
-                            let del_hov = hovered_card_btn == Some(HistCardBtn::Delete);
-                            draw_icon_btn_bg(ctx, rest_rc, rest_hov, false, p);
+                            let rest_hov = is_hov && hovered_card_btn == Some(HistCardBtn::Restore);
+                            let del_hov = is_hov && hovered_card_btn == Some(HistCardBtn::Delete);
+                            let rest_prs =
+                                pressed == Some(HistPressed::CardBtn(i, HistCardBtn::Restore))
+                                    && rest_hov;
+                            let del_prs =
+                                pressed == Some(HistPressed::CardBtn(i, HistCardBtn::Delete))
+                                    && del_hov;
+                            draw_icon_btn_bg(ctx, rest_rc, rest_hov, rest_prs, false, p);
                             draw_icon_restore(
                                 ctx,
                                 &gpu.round_stroke,
                                 rest_rc.cx(),
-                                rest_rc.cy(),
-                                if rest_hov { p.accent_text } else { p.text_secondary },
+                                rest_rc.cy() + if rest_prs { 0.5 } else { 0.0 },
+                                if rest_hov {
+                                    p.accent_text
+                                } else {
+                                    p.text_secondary
+                                },
                             );
-                            draw_icon_btn_bg(ctx, del_rc, del_hov, true, p);
+                            draw_icon_btn_bg(ctx, del_rc, del_hov, del_prs, true, p);
                             draw_icon_close(
                                 ctx,
                                 &gpu.round_stroke,
                                 del_rc.cx(),
-                                del_rc.cy(),
+                                del_rc.cy() + if del_prs { 0.5 } else { 0.0 },
                                 3.6,
                                 if del_hov {
-                                    p.text_on_brand
+                                    p.text_on_danger
                                 } else {
                                     p.text_secondary
                                 },
@@ -495,12 +540,14 @@ fn render_history() {
             );
 
             draw_hairline_separator(ctx, h - fh, w, p);
+            let clear_prs = pressed == Some(HistPressed::Clear) && hovered_clear;
             draw_danger_pill_button(
                 ctx,
                 gpu,
                 clear_rc,
                 "清空历史",
                 hovered_clear,
+                clear_prs,
                 items.is_empty(),
                 p,
             );
@@ -543,6 +590,7 @@ unsafe extern "system" fn hist_wnd_proc(
                 {
                     st.scroll_offset -= delta * 0.35;
                     clamp_scroll(st);
+                    sync_hover_from_cursor(st);
                 }
             });
             render_history();
@@ -580,7 +628,7 @@ unsafe extern "system" fn hist_wnd_proc(
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
                 let grip = RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0);
-                cursor_resize = grip.contains(mx, my);
+                cursor_resize = st.pressed.is_none() && grip.contains(mx, my);
 
                 let m = st.gpu.content_metrics();
                 let new_close = close_btn_rect(st.width_dip, m.title_bar_h).contains(mx, my);
@@ -637,22 +685,18 @@ unsafe extern "system" fn hist_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            enum ClickAction {
+            enum DownAction {
                 None,
-                FaultReadonly,
-                Close,
+                CapturePressed,
                 DragWindow,
                 StartResize,
-                Restore(Rc<dyn Fn(RecycleBinItem) -> bool>, RecycleBinItem, f32, f32),
-                DeleteOne(Rc<JsonLinesStorage<RecycleBinItem>>, Vec<RecycleBinItem>),
-                ConfirmClear,
             }
             let action = HIST_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return ClickAction::None;
+                    return DownAction::None;
                 };
                 let Some(st) = guard.as_mut() else {
-                    return ClickAction::None;
+                    return DownAction::None;
                 };
                 let scale = st.dpi as f32 / 96.0;
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
@@ -660,69 +704,143 @@ unsafe extern "system" fn hist_wnd_proc(
 
                 let m = st.gpu.content_metrics();
                 if close_btn_rect(st.width_dip, m.title_bar_h).contains(mx, my) {
-                    return ClickAction::Close;
+                    st.hovered_close = true;
+                    st.pressed = Some(HistPressed::Close);
+                    return DownAction::CapturePressed;
                 }
                 let grip = RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0);
                 if grip.contains(mx, my) {
                     st.resize.begin(st.width_dip, st.height_dip);
-                    return ClickAction::StartResize;
+                    return DownAction::StartResize;
                 }
                 if clear_btn_rect(st.width_dip, st.height_dip, &m).contains(mx, my)
                     && !st.items.is_empty()
                 {
-                    if st.storage.has_read_fault() {
-                        return ClickAction::FaultReadonly;
-                    }
-                    return ClickAction::ConfirmClear;
+                    st.hovered_clear = true;
+                    st.pressed = Some(HistPressed::Clear);
+                    return DownAction::CapturePressed;
                 }
                 let (hit_row, hit_btn) = hit_test_history_row(st, mx, my);
                 if let Some(row) = hit_row
                     && row < st.items.len()
+                    && let Some(btn) = hit_btn
                 {
-                    match hit_btn {
-                        Some(HistCardBtn::Restore) => {
-                            if st.storage.has_read_fault() {
-                                return ClickAction::FaultReadonly;
-                            }
-                            let restored = st.items[row].clone();
-                            return ClickAction::Restore(
-                                Rc::clone(&st.on_restore),
-                                restored,
-                                mx,
-                                my,
-                            );
-                        }
-                        Some(HistCardBtn::Delete) => {
-                            if st.storage.has_read_fault() {
-                                return ClickAction::FaultReadonly;
-                            }
-                            st.items.remove(row);
-                            st.heights_dirty = true;
-                            clamp_scroll(st);
-                            let (next_row, next_btn) = hit_test_history_row(st, mx, my);
-                            st.hovered_row = next_row;
-                            st.hovered_card_btn = next_btn;
-                            return ClickAction::DeleteOne(
-                                Rc::clone(&st.storage),
-                                st.items.clone(),
-                            );
-                        }
-                        None => {}
-                    }
+                    st.hovered_row = Some(row);
+                    st.hovered_card_btn = Some(btn);
+                    st.pressed = Some(HistPressed::CardBtn(row, btn));
+                    return DownAction::CapturePressed;
                 }
                 if my <= m.title_bar_h {
-                    return ClickAction::DragWindow;
+                    return DownAction::DragWindow;
                 }
-                ClickAction::None
+                DownAction::None
             });
 
             match action {
-                ClickAction::FaultReadonly => notify_storage_fault("recycle_bin.jsonl"),
+                DownAction::CapturePressed => {
+                    set_window_capture(hwnd);
+                    render_history();
+                }
+                DownAction::StartResize => set_window_capture(hwnd),
+                DownAction::DragWindow => begin_caption_drag_and_clamp(hwnd),
+                DownAction::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            enum ClickAction {
+                None,
+                Redraw,
+                FaultReadonly,
+                Close,
+                Restore(Rc<dyn Fn(RecycleBinItem) -> bool>, RecycleBinItem, f32, f32),
+                DeleteOne(Rc<JsonLinesStorage<RecycleBinItem>>, Vec<RecycleBinItem>),
+                ConfirmClear,
+            }
+            let (release_cap, action) = HIST_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return (false, ClickAction::None);
+                };
+                let Some(st) = guard.as_mut() else {
+                    return (false, ClickAction::None);
+                };
+                if let Some(pressed) = st.pressed.take() {
+                    let scale = st.dpi as f32 / 96.0;
+                    let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                    let m = st.gpu.content_metrics();
+                    let act = match pressed {
+                        HistPressed::Close
+                            if close_btn_rect(st.width_dip, m.title_bar_h).contains(mx, my) =>
+                        {
+                            ClickAction::Close
+                        }
+                        HistPressed::Clear
+                            if clear_btn_rect(st.width_dip, st.height_dip, &m).contains(mx, my)
+                                && !st.items.is_empty() =>
+                        {
+                            if st.storage.has_read_fault() {
+                                ClickAction::FaultReadonly
+                            } else {
+                                ClickAction::ConfirmClear
+                            }
+                        }
+                        HistPressed::CardBtn(row, btn) => {
+                            let (hr, hb) = hit_test_history_row(st, mx, my);
+                            if hr == Some(row) && hb == Some(btn) && row < st.items.len() {
+                                match btn {
+                                    HistCardBtn::Restore => {
+                                        if st.storage.has_read_fault() {
+                                            ClickAction::FaultReadonly
+                                        } else {
+                                            ClickAction::Restore(
+                                                Rc::clone(&st.on_restore),
+                                                st.items[row].clone(),
+                                                mx,
+                                                my,
+                                            )
+                                        }
+                                    }
+                                    HistCardBtn::Delete => {
+                                        if st.storage.has_read_fault() {
+                                            ClickAction::FaultReadonly
+                                        } else {
+                                            st.items.remove(row);
+                                            st.heights_dirty = true;
+                                            clamp_scroll(st);
+                                            let (next_row, next_btn) =
+                                                hit_test_history_row(st, mx, my);
+                                            st.hovered_row = next_row;
+                                            st.hovered_card_btn = next_btn;
+                                            ClickAction::DeleteOne(
+                                                Rc::clone(&st.storage),
+                                                st.items.clone(),
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                ClickAction::Redraw
+                            }
+                        }
+                        _ => ClickAction::Redraw,
+                    };
+                    return (true, act);
+                }
+                (st.resize.finish(), ClickAction::None)
+            });
+            if release_cap {
+                release_window_capture();
+            }
+            match action {
+                ClickAction::Redraw => render_history(),
+                ClickAction::FaultReadonly => {
+                    render_history();
+                    notify_storage_fault("recycle_bin.jsonl");
+                }
                 ClickAction::Close => unsafe {
                     let _ = DestroyWindow(hwnd);
                 },
-                ClickAction::StartResize => set_window_capture(hwnd),
-                ClickAction::DragWindow => begin_caption_drag_and_clamp(hwnd),
                 ClickAction::Restore(cb, item, mx, my) => {
                     // 先确保待办主窗写盘成功，再从回收站移除并落盘，防止目标故障时双边丢失
                     let target_id = item.id.clone();
@@ -745,8 +863,8 @@ unsafe extern "system" fn hist_wnd_proc(
                         if let Some((storage, snap)) = save_job {
                             let _ = storage.save(&snap);
                         }
-                        render_history();
                     }
+                    render_history();
                 }
                 ClickAction::DeleteOne(storage, snap) => {
                     let _ = storage.save(&snap);
@@ -754,6 +872,7 @@ unsafe extern "system" fn hist_wnd_proc(
                     render_history();
                 }
                 ClickAction::ConfirmClear => {
+                    render_history();
                     // 严禁在 RefCell 借用期内弹原生确认框，借用释放后再二次确认
                     if confirm_native_yes_no(
                         hwnd,
@@ -784,26 +903,19 @@ unsafe extern "system" fn hist_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
-            let was_resizing = HIST_STATE.with(|cell| {
-                cell.try_borrow_mut()
-                    .ok()
-                    .and_then(|mut g| g.as_mut().map(|st| st.resize.finish()))
-                    .unwrap_or(false)
-            });
-            if was_resizing {
-                release_window_capture();
-            }
-            LRESULT(0)
-        }
         WM_CAPTURECHANGED => {
-            HIST_STATE.with(|cell| {
+            let need_draw = HIST_STATE.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut()
                     && let Some(st) = guard.as_mut()
                 {
                     st.resize.finish();
+                    return st.pressed.take().is_some();
                 }
+                false
             });
+            if need_draw {
+                render_history();
+            }
             LRESULT(0)
         }
         WM_DPICHANGED => {

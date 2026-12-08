@@ -15,9 +15,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, KillTimer, SW_SHOW,
     SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -42,22 +42,22 @@ use crate::ui::tokens::{
     H_PAD, RADIUS_CONTROL, RADIUS_WINDOW, draw_icon_chevron, draw_icon_close,
 };
 use crate::ui::widgets::{
-    RectF, draw_card, draw_checkbox, draw_danger_pill_button, draw_hairline_separator,
-    draw_icon_btn_bg, draw_input_frame, draw_input_frame_tinted, draw_pill_button, draw_text,
-    draw_thin_scrollbar, draw_window_shell,
+    RectF, draw_card, draw_card_divider, draw_danger_pill_button, draw_dropdown_frame,
+    draw_hairline_separator, draw_icon_btn_bg, draw_input_frame_tinted, draw_pill_button,
+    draw_text, draw_thin_scrollbar, draw_toggle_switch, draw_window_shell,
 };
 use crate::ui::windows::quick_phrase::{ensure_phrases_file_exists, reset_default_phrases};
 use crate::ui::windows::todo_main::set_preferences_window_open;
 use crate::ui::windows::window_shell::{
     apply_wm_dpichanged, begin_caption_drag_and_clamp, center_rect_on_primary_px,
-    confirm_native_yes_no, paint_window, register_window_class, sync_window_dpi_size,
-    track_mouse_leave,
+    confirm_native_yes_no, paint_window, register_window_class, release_window_capture,
+    set_window_capture, sync_window_dpi_size, track_mouse_leave,
 };
 
 const SETTINGS_CLASS: PCWSTR = w!("WinKit_SettingsWindow_v3");
 const DROPDOWN_MAX_VISIBLE: usize = 3;
 const DROPDOWN_PAD_Y: f32 = 4.0;
-const CARD_PAD_X: f32 = 12.0;
+const CARD_PAD_X: f32 = 14.0;
 const CARD_PAD_Y: f32 = 8.0;
 const CARD_GAP_Y: f32 = 14.0;
 
@@ -188,6 +188,14 @@ impl ControlId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressedTarget {
+    Close,
+    ResetDefault,
+    Save,
+    Control(ControlId),
+}
+
 struct SettingsState {
     hwnd: HWND,
     dpi: u32,
@@ -215,6 +223,7 @@ struct SettingsState {
     hovered_close: bool,
     hovered_reset_def: bool,
     hovered_save: bool,
+    pressed: Option<PressedTarget>,
     bounds_reset_feedback: bool,
     phrases_reset_feedback: bool,
     clipboard_clear_feedback: bool,
@@ -345,6 +354,7 @@ pub fn show_settings_window(
         hovered_close: false,
         hovered_reset_def: false,
         hovered_save: false,
+        pressed: None,
         bounds_reset_feedback: false,
         phrases_reset_feedback: false,
         clipboard_clear_feedback: false,
@@ -432,12 +442,18 @@ pub fn update_settings_theme(palette: ThemePalette) {
         let (new_w, new_h) =
             clamped_settings_size(&m, work_px.height() as f32 / mon_scale.max(1.0));
         let mut resize_req = None;
+        let mut release_cap = false;
         if (new_w - st.win_w).abs() > 0.5 || (new_h - st.win_h).abs() > 0.5 {
             st.win_w = new_w;
             st.win_h = new_h;
             st.open_dropdown = None;
             st.dropdown_scroll = 0.0;
             st.hovered_dropdown_opt = None;
+            st.hovered_control = None;
+            st.hovered_close = false;
+            st.hovered_reset_def = false;
+            st.hovered_save = false;
+            release_cap = st.pressed.take().is_some();
             let scale = st.dpi as f32 / 96.0;
             let pw = (new_w * scale).round().max(1.0) as i32;
             let ph = (new_h * scale).round().max(1.0) as i32;
@@ -449,9 +465,12 @@ pub fn update_settings_theme(palette: ThemePalette) {
         st.content_height = estimate_content_height(&m);
         let max_s = (st.content_height - viewport_rect(st.win_w, st.win_h, &m).h).max(0.0);
         st.scroll_offset = st.scroll_offset.clamp(0.0, max_s);
-        Some((st.hwnd, resize_req))
+        Some((st.hwnd, resize_req, release_cap))
     });
-    if let Some((hwnd, resize_req)) = info {
+    if let Some((hwnd, resize_req, release_cap)) = info {
+        if release_cap {
+            release_window_capture();
+        }
         if let Some((pw, ph, work_px)) = resize_req {
             let mut rc = RECT::default();
             let (nx, ny) = if unsafe { GetWindowRect(hwnd, &mut rc).is_ok() } {
@@ -698,7 +717,7 @@ fn render_settings() {
 
         let fmt_title = gpu.fmt_title();
         let fmt_bold = gpu.fmt_body_sm_bold();
-        let fmt_body = gpu.fmt_body_sm();
+        let fmt_dd_center = gpu.fmt_body_sm_center();
         let fmt_meta_wrap = gpu.fmt_meta_wrap();
 
         let _ = surf.render(gpu, |ctx| {
@@ -715,20 +734,27 @@ fn render_settings() {
                 p.text_primary,
             );
             let close_rc = close_btn_rect(win_w, m.title_bar_h);
-            draw_icon_btn_bg(ctx, close_rc, st.hovered_close, true, p);
+            let close_pressed = st.pressed == Some(PressedTarget::Close) && st.hovered_close;
+            draw_icon_btn_bg(ctx, close_rc, st.hovered_close, close_pressed, true, p);
             draw_icon_close(
                 ctx,
                 &gpu.round_stroke,
                 close_rc.cx(),
-                close_rc.cy(),
+                close_rc.cy() + if close_pressed { 0.5 } else { 0.0 },
                 4.2,
                 if st.hovered_close {
-                    p.text_on_brand
+                    p.text_on_danger
                 } else {
                     p.text_secondary
                 },
             );
             draw_hairline_separator(ctx, m.title_bar_h - 1.0, win_w, p);
+
+            let div_l = card_x + CARD_PAD_X;
+            let div_r = card_x + card_w - CARD_PAD_X;
+            let is_ctrl_pressed = |id: ControlId| {
+                st.pressed == Some(PressedTarget::Control(id)) && st.hovered_control == Some(id)
+            };
 
             // 内容滚动区
             unsafe {
@@ -755,30 +781,40 @@ fn render_settings() {
             );
             hits.push(HitItem { id: ControlId::HkTodo, rect: hk1_rc });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             // 1.2 展开显示
             let c1 = draw_check_row(
                 ctx, gpu, p, &m, card_x, card_w, ry,
                 "待办内容展开显示",
-                st.draft.todo_expanded_display, st.hovered_control == Some(ControlId::ChkTodoExpand),
+                st.draft.todo_expanded_display,
+                st.hovered_control == Some(ControlId::ChkTodoExpand),
+                is_ctrl_pressed(ControlId::ChkTodoExpand),
             );
             hits.push(HitItem { id: ControlId::ChkTodoExpand, rect: c1 });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             // 1.3 穿透模式
             let c2 = draw_check_row(
                 ctx, gpu, p, &m, card_x, card_w, ry,
                 "穿透模式",
-                st.draft.todo_is_pass_through, st.hovered_control == Some(ControlId::ChkTodoPass),
+                st.draft.todo_is_pass_through,
+                st.hovered_control == Some(ControlId::ChkTodoPass),
+                is_ctrl_pressed(ControlId::ChkTodoPass),
             );
             hits.push(HitItem { id: ControlId::ChkTodoPass, rect: c2 });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             // 1.4 双击托盘
             let c3 = draw_check_row(
                 ctx, gpu, p, &m, card_x, card_w, ry,
                 "双击托盘唤出待办清单",
-                st.draft.tray_double_click_todo_enabled, st.hovered_control == Some(ControlId::ChkTrayDbl),
+                st.draft.tray_double_click_todo_enabled,
+                st.hovered_control == Some(ControlId::ChkTrayDbl),
+                is_ctrl_pressed(ControlId::ChkTrayDbl),
             );
             hits.push(HitItem { id: ControlId::ChkTrayDbl, rect: c3 });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             // 1.5 历史保留天数
             let d1 = draw_dropdown_row(
                 ctx, gpu, p, &m, card_x, card_w, ctrl_w, ry,
@@ -786,9 +822,11 @@ fn render_settings() {
                 label_for_i32(RETENTION_OPTS, st.draft.recycle_bin_retention_days),
                 st.open_dropdown.is_some_and(|(k, _)| k == DropdownKind::RetentionDays),
                 st.hovered_control == Some(ControlId::CmbRetention),
+                is_ctrl_pressed(ControlId::CmbRetention),
             );
             hits.push(HitItem { id: ControlId::CmbRetention, rect: d1 });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             // 1.6 重置布局按钮（与右列快捷键/下拉框严格等宽垂直对齐）
             let rb_rc = RectF::new(
                 card_x + card_w - CARD_PAD_X - ctrl_w,
@@ -811,6 +849,7 @@ fn render_settings() {
                 if st.bounds_reset_feedback { "已重置" } else { "重置布局" },
                 false,
                 st.hovered_control == Some(ControlId::BtnResetBounds),
+                is_ctrl_pressed(ControlId::BtnResetBounds),
                 st.bounds_reset_feedback,
                 p,
             );
@@ -828,10 +867,13 @@ fn render_settings() {
             let c4 = draw_check_row(
                 ctx, gpu, p, &m, card_x, card_w, ry,
                 &qp_title,
-                st.draft.quick_phrase_enabled, st.hovered_control == Some(ControlId::ChkQuickPhrase),
+                st.draft.quick_phrase_enabled,
+                st.hovered_control == Some(ControlId::ChkQuickPhrase),
+                is_ctrl_pressed(ControlId::ChkQuickPhrase),
             );
             hits.push(HitItem { id: ControlId::ChkQuickPhrase, rect: c4 });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             let hk_qp_rc = draw_hotkey_row(
                 ctx, gpu, p, &m, card_x, card_w, ctrl_w, ry,
                 "连击触发字符",
@@ -845,6 +887,7 @@ fn render_settings() {
             );
             hits.push(HitItem { id: ControlId::HkQuickPhraseTrigger, rect: hk_qp_rc });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             let pair_gap = 6.0;
             let small_btn_w = (ctrl_w - pair_gap) * 0.5;
             let btn_y = ry + ((row_h - ctrl_h) * 0.5).round();
@@ -860,12 +903,18 @@ fn render_settings() {
                 row_h,
                 "短语库管理",
             );
-            draw_pill_button(ctx, gpu, ep_rc, "编辑", false, st.hovered_control == Some(ControlId::BtnEditPhrases), false, p);
+            draw_pill_button(
+                ctx, gpu, ep_rc, "编辑", false,
+                st.hovered_control == Some(ControlId::BtnEditPhrases),
+                is_ctrl_pressed(ControlId::BtnEditPhrases),
+                false, p,
+            );
             draw_pill_button(
                 ctx, gpu, rp_rc,
                 if st.phrases_reset_feedback { "已重置" } else { "重置" },
                 false,
                 st.hovered_control == Some(ControlId::BtnResetPhrases),
+                is_ctrl_pressed(ControlId::BtnResetPhrases),
                 st.phrases_reset_feedback,
                 p,
             );
@@ -888,45 +937,80 @@ fn render_settings() {
             );
             hits.push(HitItem { id: ControlId::HkClipboard, rect: hk2_rc });
             ry += row_h;
-            let c5 = draw_check_row(ctx, gpu, p, &m, card_x, card_w, ry, "启用剪贴板监听与记录", st.draft.paste_enable_monitoring, st.hovered_control == Some(ControlId::ChkPasteMon));
+            draw_card_divider(ctx, ry, div_l, div_r, p);
+            let c5 = draw_check_row(
+                ctx, gpu, p, &m, card_x, card_w, ry,
+                "启用剪贴板监听与记录",
+                st.draft.paste_enable_monitoring,
+                st.hovered_control == Some(ControlId::ChkPasteMon),
+                is_ctrl_pressed(ControlId::ChkPasteMon),
+            );
             hits.push(HitItem { id: ControlId::ChkPasteMon, rect: c5 });
             ry += row_h;
-            let c6 = draw_check_row(ctx, gpu, p, &m, card_x, card_w, ry, "启用历史文本自动去重", st.draft.paste_enable_text_deduplication, st.hovered_control == Some(ControlId::ChkPasteDedup));
+            draw_card_divider(ctx, ry, div_l, div_r, p);
+            let c6 = draw_check_row(
+                ctx, gpu, p, &m, card_x, card_w, ry,
+                "启用历史文本自动去重",
+                st.draft.paste_enable_text_deduplication,
+                st.hovered_control == Some(ControlId::ChkPasteDedup),
+                is_ctrl_pressed(ControlId::ChkPasteDedup),
+            );
             hits.push(HitItem { id: ControlId::ChkPasteDedup, rect: c6 });
             ry += row_h;
-            let c_move_top = draw_check_row(ctx, gpu, p, &m, card_x, card_w, ry, "粘贴文本后自动移至顶部", st.draft.paste_move_to_top_on_use, st.hovered_control == Some(ControlId::ChkPasteMoveTop));
+            draw_card_divider(ctx, ry, div_l, div_r, p);
+            let c_move_top = draw_check_row(
+                ctx, gpu, p, &m, card_x, card_w, ry,
+                "粘贴文本后自动移至顶部",
+                st.draft.paste_move_to_top_on_use,
+                st.hovered_control == Some(ControlId::ChkPasteMoveTop),
+                is_ctrl_pressed(ControlId::ChkPasteMoveTop),
+            );
             hits.push(HitItem { id: ControlId::ChkPasteMoveTop, rect: c_move_top });
             ry += row_h;
-            let c7 = draw_check_row(ctx, gpu, p, &m, card_x, card_w, ry, "记忆剪贴板列表滚动位置", st.draft.paste_remember_scroll_position, st.hovered_control == Some(ControlId::ChkPasteScroll));
+            draw_card_divider(ctx, ry, div_l, div_r, p);
+            let c7 = draw_check_row(
+                ctx, gpu, p, &m, card_x, card_w, ry,
+                "记忆剪贴板列表滚动位置",
+                st.draft.paste_remember_scroll_position,
+                st.hovered_control == Some(ControlId::ChkPasteScroll),
+                is_ctrl_pressed(ControlId::ChkPasteScroll),
+            );
             hits.push(HitItem { id: ControlId::ChkPasteScroll, rect: c7 });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             let d2 = draw_dropdown_row(
                 ctx, gpu, p, &m, card_x, card_w, ctrl_w, ry,
                 "文本记录保留条数",
                 label_for_i32(PASTE_MAX_OPTS, st.draft.paste_max_items),
                 st.open_dropdown.is_some_and(|(k, _)| k == DropdownKind::PasteMaxItems),
                 st.hovered_control == Some(ControlId::CmbPasteMax),
+                is_ctrl_pressed(ControlId::CmbPasteMax),
             );
             hits.push(HitItem { id: ControlId::CmbPasteMax, rect: d2 });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             let d3 = draw_dropdown_row(
                 ctx, gpu, p, &m, card_x, card_w, ctrl_w, ry,
                 "图片历史保留天数",
                 label_for_i32(IMG_DAYS_OPTS, st.draft.clipboard_image_retention_days),
                 st.open_dropdown.is_some_and(|(k, _)| k == DropdownKind::ImageDays),
                 st.hovered_control == Some(ControlId::CmbImgDays),
+                is_ctrl_pressed(ControlId::CmbImgDays),
             );
             hits.push(HitItem { id: ControlId::CmbImgDays, rect: d3 });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             let d4 = draw_dropdown_row(
                 ctx, gpu, p, &m, card_x, card_w, ctrl_w, ry,
                 "图片最大存储空间",
                 label_for_i32(IMG_MB_OPTS, st.draft.clipboard_image_max_storage_mb),
                 st.open_dropdown.is_some_and(|(k, _)| k == DropdownKind::ImageMaxMb),
                 st.hovered_control == Some(ControlId::CmbImgMb),
+                is_ctrl_pressed(ControlId::CmbImgMb),
             );
             hits.push(HitItem { id: ControlId::CmbImgMb, rect: d4 });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             let cc_rc = RectF::new(
                 card_x + card_w - CARD_PAD_X - ctrl_w,
                 ry + ((row_h - ctrl_h) * 0.5).round(),
@@ -949,6 +1033,7 @@ fn render_settings() {
                 cc_rc,
                 if st.clipboard_clear_feedback { "已清空" } else { "清空历史" },
                 st.hovered_control == Some(ControlId::BtnClearClipboard),
+                is_ctrl_pressed(ControlId::BtnClearClipboard),
                 st.clipboard_clear_feedback,
                 p,
             );
@@ -967,28 +1052,40 @@ fn render_settings() {
                 label_for_str(THEME_OPTS, &st.draft.theme_mode),
                 st.open_dropdown.is_some_and(|(k, _)| k == DropdownKind::ThemeMode),
                 st.hovered_control == Some(ControlId::CmbTheme),
+                is_ctrl_pressed(ControlId::CmbTheme),
             );
             hits.push(HitItem { id: ControlId::CmbTheme, rect: d5 });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             let d6 = draw_dropdown_row(
                 ctx, gpu, p, &m, card_x, card_w, ctrl_w, ry,
                 "窗口不透明度",
                 label_for_i32(OPACITY_OPTS, st.draft.window_opacity),
                 st.open_dropdown.is_some_and(|(k, _)| k == DropdownKind::Opacity),
                 st.hovered_control == Some(ControlId::CmbOpacity),
+                is_ctrl_pressed(ControlId::CmbOpacity),
             );
             hits.push(HitItem { id: ControlId::CmbOpacity, rect: d6 });
             ry += row_h;
+            draw_card_divider(ctx, ry, div_l, div_r, p);
             let d7 = draw_dropdown_row(
                 ctx, gpu, p, &m, card_x, card_w, ctrl_w, ry,
                 "字体大小",
                 label_for_i32(FONT_SIZE_OPTS, normalize_content_font_size(st.draft.content_font_size)),
                 st.open_dropdown.is_some_and(|(k, _)| k == DropdownKind::ContentFontSize),
                 st.hovered_control == Some(ControlId::CmbFontSize),
+                is_ctrl_pressed(ControlId::CmbFontSize),
             );
             hits.push(HitItem { id: ControlId::CmbFontSize, rect: d7 });
             ry += row_h;
-            let c8 = draw_check_row(ctx, gpu, p, &m, card_x, card_w, ry, "开机时自动启动 WinKit", st.auto_start, st.hovered_control == Some(ControlId::ChkAutoStart));
+            draw_card_divider(ctx, ry, div_l, div_r, p);
+            let c8 = draw_check_row(
+                ctx, gpu, p, &m, card_x, card_w, ry,
+                "开机时自动启动 WinKit",
+                st.auto_start,
+                st.hovered_control == Some(ControlId::ChkAutoStart),
+                is_ctrl_pressed(ControlId::ChkAutoStart),
+            );
             hits.push(HitItem { id: ControlId::ChkAutoStart, rect: c8 });
             y += card4_h + 16.0;
 
@@ -1025,8 +1122,14 @@ fn render_settings() {
                     p.error_text,
                 );
             }
-            draw_pill_button(ctx, gpu, reset_rc, "恢复默认", false, st.hovered_reset_def, false, p);
-            draw_pill_button(ctx, gpu, save_rc, "保存", true, st.hovered_save, false, p);
+            let rst_pressed = st.pressed == Some(PressedTarget::ResetDefault) && st.hovered_reset_def;
+            let save_pressed = st.pressed == Some(PressedTarget::Save) && st.hovered_save;
+            draw_pill_button(
+                ctx, gpu, reset_rc, "恢复默认", false, st.hovered_reset_def, rst_pressed, false, p,
+            );
+            draw_pill_button(
+                ctx, gpu, save_rc, "保存", true, st.hovered_save, save_pressed, false, p,
+            );
 
             // 置于所有裁剪区与底栏之后的最顶层叠加绘制展开下拉浮层菜单（最多展示 3 项，超出可滚轮滚动）
             if let Some((kind, anchor)) = st.open_dropdown {
@@ -1094,21 +1197,6 @@ fn render_settings() {
                                     &b,
                                 );
                             }
-                            // 当前选中项左侧极简 2.5px 品牌指示竖条
-                            if is_sel
-                                && let Ok(accent_b) = ctx.CreateSolidColorBrush(&p.accent_text, None)
-                            {
-                                let bar_h = (opt_rc.h * 0.52).clamp(10.0, 16.0);
-                                let bar_y = opt_rc.y + (opt_rc.h - bar_h) * 0.5;
-                                ctx.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: RectF::new(opt_rc.x + 2.0, bar_y, 2.5, bar_h).to_d2d(),
-                                        radiusX: 1.25,
-                                        radiusY: 1.25,
-                                    },
-                                    &accent_b,
-                                );
-                            }
                         }
                     }
                     let txt_col = if is_sel && st.hovered_dropdown_opt.is_none() {
@@ -1119,8 +1207,8 @@ fn render_settings() {
                     draw_text(
                         ctx,
                         lbl,
-                        &fmt_body,
-                        RectF::new(opt_rc.x + 9.0, opt_rc.y, (opt_rc.w - 13.0).max(10.0), opt_rc.h),
+                        &fmt_dd_center,
+                        RectF::new(pop_rc.x + 11.0, opt_rc.y, (pop_rc.w - 22.0).max(10.0), opt_rc.h),
                         txt_col,
                     );
                 }
@@ -1215,11 +1303,18 @@ fn draw_check_row(
     title: &str,
     checked: bool,
     hovered: bool,
+    pressed: bool,
 ) -> RectF {
     let hit_rc = RectF::new(card_x + 6.0, ry + 1.0, card_w - 12.0, m.settings_row_h - 2.0);
     if hovered {
-        let mut subtle = p.item_hover;
-        subtle.a *= 0.55;
+        let mut subtle = if pressed {
+            p.item_pressed
+        } else {
+            p.item_hover
+        };
+        if !pressed {
+            subtle.a *= 0.72;
+        }
         unsafe {
             if let Ok(b) = ctx.CreateSolidColorBrush(&subtle, None) {
                 ctx.FillRoundedRectangle(
@@ -1233,9 +1328,10 @@ fn draw_check_row(
             }
         }
     }
-    draw_row_labels(ctx, gpu, p, card_x + CARD_PAD_X, ry, card_w - 46.0, m.settings_row_h, title);
-    let rc = RectF::new(card_x + card_w - CARD_PAD_X - 16.0, ry, 16.0, m.settings_row_h);
-    draw_checkbox(ctx, gpu, rc, checked, hovered, p);
+    let label_w = (card_w - CARD_PAD_X * 2.0 - 44.0).max(80.0);
+    draw_row_labels(ctx, gpu, p, card_x + CARD_PAD_X, ry, label_w, m.settings_row_h, title);
+    let rc = RectF::new(card_x + card_w - CARD_PAD_X - 36.0, ry, 36.0, m.settings_row_h);
+    draw_toggle_switch(ctx, rc, checked, hovered, pressed, p);
     hit_rc
 }
 
@@ -1253,6 +1349,7 @@ fn draw_dropdown_row(
     label: &str,
     open: bool,
     hovered: bool,
+    pressed: bool,
 ) -> RectF {
     let ctrl_x = card_x + card_w - CARD_PAD_X - ctrl_w;
     let label_w = (ctrl_x - (card_x + CARD_PAD_X) - 8.0).max(80.0);
@@ -1263,20 +1360,21 @@ fn draw_dropdown_row(
         ctrl_w,
         m.settings_ctrl_h,
     );
-    draw_input_frame(ctx, rc, open, hovered, p);
-    let fmt_body = gpu.fmt_body_sm();
+    draw_dropdown_frame(ctx, rc, open, hovered, pressed, p);
+    let fmt_center = gpu.fmt_body_sm_center();
+    let dy = if pressed { 0.5 } else { 0.0 };
     draw_text(
         ctx,
         label,
-        &fmt_body,
-        RectF::new(rc.x + 10.0, rc.y, (rc.w - 28.0).max(16.0), rc.h),
+        &fmt_center,
+        RectF::new(rc.x + 18.0, rc.y + dy, (rc.w - 36.0).max(16.0), rc.h),
         p.text_primary,
     );
     draw_icon_chevron(
         ctx,
         &gpu.round_stroke,
         rc.right() - 12.0,
-        rc.cy(),
+        rc.cy() + dy,
         open,
         if open {
             p.accent_text
@@ -1404,43 +1502,69 @@ unsafe extern "system" fn settings_wnd_proc(
                 y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
             };
             let pt_ok = unsafe { ScreenToClient(hwnd, &mut client_pt).as_bool() };
-            SETTINGS_STATE.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(st) = guard.as_mut()
-                {
-                    let m = st.gpu.content_metrics();
-                    let dd_item_h = m.settings_dd_item_h;
-                    if let Some((kind, anchor)) = st.open_dropdown {
-                        let s = st.dpi as f32 / 96.0;
-                        let mx = client_pt.x as f32 / s;
-                        let my = client_pt.y as f32 / s;
-                        let labels = dropdown_labels(kind);
-                        let pop = dropdown_popup_rect(anchor, labels.len(), dd_item_h, st.win_h, m.title_bar_h);
-                        if pt_ok && pop.contains(mx, my) {
-                            let max_dd = dropdown_max_scroll(labels.len(), dd_item_h);
-                            if max_dd > 0.0 {
-                                let step = (delta / 120.0) * dd_item_h;
-                                st.dropdown_scroll = (st.dropdown_scroll - step).clamp(0.0, max_dd);
-                                st.hovered_dropdown_opt = dropdown_hit_option(
-                                    pop,
-                                    labels.len(),
-                                    st.dropdown_scroll,
-                                    dd_item_h,
-                                    mx,
-                                    my,
-                                );
-                            }
-                            return;
+            let release_cap = SETTINGS_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(st) = guard.as_mut() else {
+                    return false;
+                };
+                let m = st.gpu.content_metrics();
+                let dd_item_h = m.settings_dd_item_h;
+                let s = st.dpi as f32 / 96.0;
+                let mx = client_pt.x as f32 / s;
+                let my = client_pt.y as f32 / s;
+                if let Some((kind, anchor)) = st.open_dropdown {
+                    let labels = dropdown_labels(kind);
+                    let pop = dropdown_popup_rect(
+                        anchor,
+                        labels.len(),
+                        dd_item_h,
+                        st.win_h,
+                        m.title_bar_h,
+                    );
+                    if pt_ok && pop.contains(mx, my) {
+                        let max_dd = dropdown_max_scroll(labels.len(), dd_item_h);
+                        if max_dd > 0.0 {
+                            let step = (delta / 120.0) * dd_item_h;
+                            st.dropdown_scroll = (st.dropdown_scroll - step).clamp(0.0, max_dd);
+                            st.hovered_dropdown_opt = dropdown_hit_option(
+                                pop,
+                                labels.len(),
+                                st.dropdown_scroll,
+                                dd_item_h,
+                                mx,
+                                my,
+                            );
                         }
-                        st.open_dropdown = None;
-                        st.dropdown_scroll = 0.0;
-                        st.hovered_dropdown_opt = None;
+                        return false;
                     }
-                    let max_s =
-                        (st.content_height - viewport_rect(st.win_w, st.win_h, &m).h).max(0.0);
-                    st.scroll_offset = (st.scroll_offset - delta * 0.4).clamp(0.0, max_s);
+                    st.open_dropdown = None;
+                    st.dropdown_scroll = 0.0;
+                    st.hovered_dropdown_opt = None;
                 }
+                let vp = viewport_rect(st.win_w, st.win_h, &m);
+                let max_s = (st.content_height - vp.h).max(0.0);
+                let old_scroll = st.scroll_offset;
+                st.scroll_offset = (st.scroll_offset - delta * 0.4).clamp(0.0, max_s);
+                let dy = old_scroll - st.scroll_offset;
+                if dy.abs() > 0.001 {
+                    for h in &mut st.hit_items {
+                        h.rect.y += dy;
+                    }
+                }
+                if pt_ok {
+                    st.hovered_control = if vp.contains(mx, my) {
+                        st.hit_items.iter().find(|h| h.rect.contains(mx, my)).map(|h| h.id)
+                    } else {
+                        None
+                    };
+                }
+                matches!(st.pressed, Some(PressedTarget::Control(_))) && st.pressed.take().is_some()
             });
+            if release_cap {
+                release_window_capture();
+            }
             render_settings();
             LRESULT(0)
         }
@@ -1521,24 +1645,19 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            enum PostAct {
+            enum DownAct {
                 None,
                 Redraw,
-                Close,
+                CapturePressed,
                 Drag,
                 Preview(ThemePreviewCallback, String, i32, i32),
-                ResetBounds(Rc<dyn Fn()>),
-                ResetPhrases(AppPaths),
-                ClearClipboard(Rc<dyn Fn()>),
-                OpenPhrases(AppPaths),
-                SaveAndClose(Rc<dyn Fn(AppSettings)>, AppSettings, bool),
             }
             let act = SETTINGS_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return PostAct::None;
+                    return DownAct::None;
                 };
                 let Some(st) = guard.as_mut() else {
-                    return PostAct::None;
+                    return DownAct::None;
                 };
                 let m = st.gpu.content_metrics();
                 let dd_item_h = m.settings_dd_item_h;
@@ -1561,6 +1680,15 @@ unsafe extern "system" fn settings_wnd_proc(
                     st.open_dropdown = None;
                     st.dropdown_scroll = 0.0;
                     st.hovered_dropdown_opt = None;
+                    st.pressed = None;
+                    st.hovered_close = close_btn_rect(st.win_w, m.title_bar_h).contains(mx, my);
+                    st.hovered_reset_def = footer_reset_rect(st.win_w, st.win_h, &m).contains(mx, my);
+                    st.hovered_save = footer_save_rect(st.win_w, st.win_h, &m).contains(mx, my);
+                    st.hovered_control = if viewport_rect(st.win_w, st.win_h, &m).contains(mx, my) {
+                        st.hit_items.iter().find(|h| h.rect.contains(mx, my)).map(|h| h.id)
+                    } else {
+                        None
+                    };
                     if let Some(i) = hit_opt {
                         match kind {
                             DropdownKind::RetentionDays => st.draft.recycle_bin_retention_days = RETENTION_OPTS[i].1,
@@ -1569,7 +1697,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             DropdownKind::ImageMaxMb => st.draft.clipboard_image_max_storage_mb = IMG_MB_OPTS[i].1,
                             DropdownKind::ThemeMode => {
                                 st.draft.theme_mode = THEME_OPTS[i].1.to_string();
-                                return PostAct::Preview(
+                                return DownAct::Preview(
                                     Rc::clone(&st.callbacks.on_preview_theme),
                                     st.draft.theme_mode.clone(),
                                     st.draft.window_opacity,
@@ -1578,7 +1706,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             DropdownKind::Opacity => {
                                 st.draft.window_opacity = OPACITY_OPTS[i].1;
-                                return PostAct::Preview(
+                                return DownAct::Preview(
                                     Rc::clone(&st.callbacks.on_preview_theme),
                                     st.draft.theme_mode.clone(),
                                     st.draft.window_opacity,
@@ -1587,7 +1715,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             DropdownKind::ContentFontSize => {
                                 st.draft.content_font_size = FONT_SIZE_OPTS[i].1;
-                                return PostAct::Preview(
+                                return DownAct::Preview(
                                     Rc::clone(&st.callbacks.on_preview_theme),
                                     st.draft.theme_mode.clone(),
                                     st.draft.window_opacity,
@@ -1596,181 +1724,272 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                         }
                     }
-                    return PostAct::Redraw;
+                    return DownAct::Redraw;
                 }
 
+                let mut cancelled_capture = false;
                 if st.capturing.is_some() {
                     st.capturing = None;
                     set_hotkey_capturing(false);
+                    cancelled_capture = true;
                 }
 
                 if close_btn_rect(st.win_w, m.title_bar_h).contains(mx, my) {
-                    return PostAct::Close;
+                    st.hovered_close = true;
+                    st.pressed = Some(PressedTarget::Close);
+                    return DownAct::CapturePressed;
                 }
                 if footer_reset_rect(st.win_w, st.win_h, &m).contains(mx, my) {
-                    st.draft = AppSettings::default();
-                    st.pre_pass_pinned = false;
-                    st.auto_start = false;
-                    st.error_message = None;
-                    return PostAct::Preview(
-                        Rc::clone(&st.callbacks.on_preview_theme),
-                        st.draft.theme_mode.clone(),
-                        st.draft.window_opacity,
-                        st.draft.content_font_size,
-                    );
+                    st.hovered_reset_def = true;
+                    st.pressed = Some(PressedTarget::ResetDefault);
+                    return DownAct::CapturePressed;
                 }
                 if footer_save_rect(st.win_w, st.win_h, &m).contains(mx, my) {
-                    let hk1 = HotkeyDescriptor::parse(&st.draft.hotkey_todo_top_toggle);
-                    let hk2 = HotkeyDescriptor::parse(&st.draft.hotkey_clipboard_toggle);
-                    match (hk1, hk2) {
-                        (Some(a), Some(b))
-                            if a.has_valid_modifier_or_function_key()
-                                && b.has_valid_modifier_or_function_key() =>
-                        {
-                            if a.conflicts_with(&b) {
-                                st.error_message = Some("两个全局快捷键不能相同".into());
-                                return PostAct::Redraw;
-                            }
-                            if st.draft.todo_is_pass_through {
-                                st.draft.todo_is_pinned = true;
-                            }
-                            st.draft.quick_phrase_trigger_key =
-                                normalize_quick_phrase_trigger_key(&st.draft.quick_phrase_trigger_key)
-                                    .to_string();
-                            st.draft.content_font_size =
-                                normalize_content_font_size(st.draft.content_font_size);
-                            st.saved = true;
-                            return PostAct::SaveAndClose(
-                                Rc::clone(&st.callbacks.on_save_settings),
-                                st.draft.clone(),
-                                st.auto_start,
-                            );
-                        }
-                        _ => {
-                            st.error_message = Some("快捷键格式无效，需含修饰键或 F1~F24".into());
-                            return PostAct::Redraw;
-                        }
-                    }
+                    st.hovered_save = true;
+                    st.pressed = Some(PressedTarget::Save);
+                    return DownAct::CapturePressed;
                 }
 
                 if viewport_rect(st.win_w, st.win_h, &m).contains(mx, my)
                     && let Some(hit) = st.hit_items.iter().find(|h| h.rect.contains(mx, my))
                 {
                     let id = hit.id;
-                    let rc = hit.rect;
-                    if let Some(kind) = id.dropdown_kind() {
-                        let count = dropdown_labels(kind).len();
-                        let sel_idx = current_dropdown_selected_index(&st.draft, kind);
-                        st.open_dropdown = Some((kind, rc));
-                        st.dropdown_scroll = dropdown_initial_scroll(sel_idx, count, dd_item_h);
-                        st.hovered_dropdown_opt = None;
-                        return PostAct::Redraw;
+                    let hk_field = match id {
+                        ControlId::HkTodo => Some(HotkeyField::Todo),
+                        ControlId::HkClipboard => Some(HotkeyField::Clipboard),
+                        ControlId::HkQuickPhraseTrigger => Some(HotkeyField::QuickPhraseTrigger),
+                        _ => None,
+                    };
+                    if let Some(field) = hk_field {
+                        st.hovered_control = Some(id);
+                        st.capturing = Some(field);
+                        set_hotkey_capturing(true);
+                        return DownAct::Redraw;
                     }
-                    match id {
-                        ControlId::HkTodo => {
-                            st.capturing = Some(HotkeyField::Todo);
-                            set_hotkey_capturing(true);
-                            return PostAct::Redraw;
-                        }
-                        ControlId::HkClipboard => {
-                            st.capturing = Some(HotkeyField::Clipboard);
-                            set_hotkey_capturing(true);
-                            return PostAct::Redraw;
-                        }
-                        ControlId::ChkTodoExpand => {
-                            st.draft.todo_expanded_display = !st.draft.todo_expanded_display;
-                            return PostAct::Redraw;
-                        }
-                        ControlId::ChkTodoPass => {
-                            st.draft.todo_is_pass_through = !st.draft.todo_is_pass_through;
-                            if st.draft.todo_is_pass_through {
-                                st.pre_pass_pinned = st.draft.todo_is_pinned;
-                                st.draft.todo_is_pinned = true;
-                            } else {
-                                st.draft.todo_is_pinned = st.pre_pass_pinned;
-                            }
-                            return PostAct::Redraw;
-                        }
-                        ControlId::ChkTrayDbl => {
-                            st.draft.tray_double_click_todo_enabled =
-                                !st.draft.tray_double_click_todo_enabled;
-                            return PostAct::Redraw;
-                        }
-                        ControlId::BtnResetBounds => {
-                            if !st.bounds_reset_feedback {
-                                st.bounds_reset_feedback = true;
-                                return PostAct::ResetBounds(Rc::clone(&st.callbacks.on_reset_todo_bounds));
-                            }
-                        }
-                        ControlId::ChkQuickPhrase => {
-                            st.draft.quick_phrase_enabled = !st.draft.quick_phrase_enabled;
-                            return PostAct::Redraw;
-                        }
-                        ControlId::HkQuickPhraseTrigger => {
-                            st.capturing = Some(HotkeyField::QuickPhraseTrigger);
-                            set_hotkey_capturing(true);
-                            return PostAct::Redraw;
-                        }
-                        ControlId::BtnEditPhrases => {
-                            return PostAct::OpenPhrases(st.paths.clone());
-                        }
-                        ControlId::BtnResetPhrases => {
-                            if !st.phrases_reset_feedback {
-                                return PostAct::ResetPhrases(st.paths.clone());
-                            }
-                        }
-                        ControlId::ChkPasteMon => {
-                            st.draft.paste_enable_monitoring = !st.draft.paste_enable_monitoring;
-                            return PostAct::Redraw;
-                        }
-                        ControlId::ChkPasteDedup => {
-                            st.draft.paste_enable_text_deduplication =
-                                !st.draft.paste_enable_text_deduplication;
-                            return PostAct::Redraw;
-                        }
-                        ControlId::ChkPasteMoveTop => {
-                            st.draft.paste_move_to_top_on_use =
-                                !st.draft.paste_move_to_top_on_use;
-                            return PostAct::Redraw;
-                        }
-                        ControlId::ChkPasteScroll => {
-                            st.draft.paste_remember_scroll_position =
-                                !st.draft.paste_remember_scroll_position;
-                            return PostAct::Redraw;
-                        }
-                        ControlId::ChkAutoStart => {
-                            st.auto_start = !st.auto_start;
-                            return PostAct::Redraw;
-                        }
-                        ControlId::BtnClearClipboard => {
-                            if !st.clipboard_clear_feedback {
-                                return PostAct::ClearClipboard(Rc::clone(
-                                    &st.callbacks.on_clear_clipboard_unpinned,
-                                ));
-                            }
-                        }
-                        ControlId::CmbRetention
-                        | ControlId::CmbPasteMax
-                        | ControlId::CmbImgDays
-                        | ControlId::CmbImgMb
-                        | ControlId::CmbTheme
-                        | ControlId::CmbOpacity
-                        | ControlId::CmbFontSize => {}
+                    let is_disabled = (id == ControlId::BtnResetBounds && st.bounds_reset_feedback)
+                        || (id == ControlId::BtnResetPhrases && st.phrases_reset_feedback)
+                        || (id == ControlId::BtnClearClipboard && st.clipboard_clear_feedback);
+                    if !is_disabled {
+                        st.hovered_control = Some(id);
+                        st.pressed = Some(PressedTarget::Control(id));
+                        return DownAct::CapturePressed;
                     }
                 }
 
                 if my <= m.title_bar_h {
-                    return PostAct::Drag;
+                    return DownAct::Drag;
                 }
-                PostAct::None
+                if cancelled_capture {
+                    DownAct::Redraw
+                } else {
+                    DownAct::None
+                }
             });
+
+            match act {
+                DownAct::Redraw => render_settings(),
+                DownAct::CapturePressed => {
+                    set_window_capture(hwnd);
+                    render_settings();
+                }
+                DownAct::Drag => begin_caption_drag_and_clamp(hwnd),
+                DownAct::Preview(cb, mode, opacity, font_sz) => {
+                    cb(&mode, opacity, font_sz);
+                }
+                DownAct::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            enum PostAct {
+                None,
+                Redraw,
+                Close,
+                Preview(ThemePreviewCallback, String, i32, i32),
+                ResetBounds(Rc<dyn Fn()>),
+                ResetPhrases(AppPaths),
+                ClearClipboard(Rc<dyn Fn()>),
+                OpenPhrases(AppPaths),
+                SaveAndClose(Rc<dyn Fn(AppSettings)>, AppSettings, bool),
+            }
+            let (had_press, act) = SETTINGS_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return (false, PostAct::None);
+                };
+                let Some(st) = guard.as_mut() else {
+                    return (false, PostAct::None);
+                };
+                let Some(pressed) = st.pressed.take() else {
+                    return (false, PostAct::None);
+                };
+                let m = st.gpu.content_metrics();
+                let dd_item_h = m.settings_dd_item_h;
+                let s = st.dpi as f32 / 96.0;
+                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / s;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / s;
+
+                let post = match pressed {
+                    PressedTarget::Close if close_btn_rect(st.win_w, m.title_bar_h).contains(mx, my) => {
+                        PostAct::Close
+                    }
+                    PressedTarget::ResetDefault
+                        if footer_reset_rect(st.win_w, st.win_h, &m).contains(mx, my) =>
+                    {
+                        st.draft = AppSettings::default();
+                        st.pre_pass_pinned = false;
+                        st.auto_start = false;
+                        st.error_message = None;
+                        PostAct::Preview(
+                            Rc::clone(&st.callbacks.on_preview_theme),
+                            st.draft.theme_mode.clone(),
+                            st.draft.window_opacity,
+                            st.draft.content_font_size,
+                        )
+                    }
+                    PressedTarget::Save
+                        if footer_save_rect(st.win_w, st.win_h, &m).contains(mx, my) =>
+                    {
+                        let hk1 = HotkeyDescriptor::parse(&st.draft.hotkey_todo_top_toggle);
+                        let hk2 = HotkeyDescriptor::parse(&st.draft.hotkey_clipboard_toggle);
+                        match (hk1, hk2) {
+                            (Some(a), Some(b))
+                                if a.has_valid_modifier_or_function_key()
+                                    && b.has_valid_modifier_or_function_key() =>
+                            {
+                                if a.conflicts_with(&b) {
+                                    st.error_message = Some("两个全局快捷键不能相同".into());
+                                    PostAct::Redraw
+                                } else {
+                                    if st.draft.todo_is_pass_through {
+                                        st.draft.todo_is_pinned = true;
+                                    }
+                                    st.draft.quick_phrase_trigger_key =
+                                        normalize_quick_phrase_trigger_key(
+                                            &st.draft.quick_phrase_trigger_key,
+                                        )
+                                        .to_string();
+                                    st.draft.content_font_size =
+                                        normalize_content_font_size(st.draft.content_font_size);
+                                    st.saved = true;
+                                    PostAct::SaveAndClose(
+                                        Rc::clone(&st.callbacks.on_save_settings),
+                                        st.draft.clone(),
+                                        st.auto_start,
+                                    )
+                                }
+                            }
+                            _ => {
+                                st.error_message =
+                                    Some("快捷键格式无效，需含修饰键或 F1~F24".into());
+                                PostAct::Redraw
+                            }
+                        }
+                    }
+                    PressedTarget::Control(id)
+                        if viewport_rect(st.win_w, st.win_h, &m).contains(mx, my) =>
+                    {
+                        if let Some(hit) =
+                            st.hit_items.iter().find(|h| h.id == id && h.rect.contains(mx, my))
+                        {
+                            let rc = hit.rect;
+                            if let Some(kind) = id.dropdown_kind() {
+                                let count = dropdown_labels(kind).len();
+                                let sel_idx = current_dropdown_selected_index(&st.draft, kind);
+                                st.open_dropdown = Some((kind, rc));
+                                st.dropdown_scroll = dropdown_initial_scroll(sel_idx, count, dd_item_h);
+                                st.hovered_dropdown_opt = None;
+                                PostAct::Redraw
+                            } else {
+                                match id {
+                                    ControlId::ChkTodoExpand => {
+                                        st.draft.todo_expanded_display =
+                                            !st.draft.todo_expanded_display;
+                                        PostAct::Redraw
+                                    }
+                                    ControlId::ChkTodoPass => {
+                                        st.draft.todo_is_pass_through =
+                                            !st.draft.todo_is_pass_through;
+                                        if st.draft.todo_is_pass_through {
+                                            st.pre_pass_pinned = st.draft.todo_is_pinned;
+                                            st.draft.todo_is_pinned = true;
+                                        } else {
+                                            st.draft.todo_is_pinned = st.pre_pass_pinned;
+                                        }
+                                        PostAct::Redraw
+                                    }
+                                    ControlId::ChkTrayDbl => {
+                                        st.draft.tray_double_click_todo_enabled =
+                                            !st.draft.tray_double_click_todo_enabled;
+                                        PostAct::Redraw
+                                    }
+                                    ControlId::BtnResetBounds if !st.bounds_reset_feedback => {
+                                        st.bounds_reset_feedback = true;
+                                        PostAct::ResetBounds(Rc::clone(
+                                            &st.callbacks.on_reset_todo_bounds,
+                                        ))
+                                    }
+                                    ControlId::ChkQuickPhrase => {
+                                        st.draft.quick_phrase_enabled =
+                                            !st.draft.quick_phrase_enabled;
+                                        PostAct::Redraw
+                                    }
+                                    ControlId::BtnEditPhrases => {
+                                        PostAct::OpenPhrases(st.paths.clone())
+                                    }
+                                    ControlId::BtnResetPhrases if !st.phrases_reset_feedback => {
+                                        PostAct::ResetPhrases(st.paths.clone())
+                                    }
+                                    ControlId::ChkPasteMon => {
+                                        st.draft.paste_enable_monitoring =
+                                            !st.draft.paste_enable_monitoring;
+                                        PostAct::Redraw
+                                    }
+                                    ControlId::ChkPasteDedup => {
+                                        st.draft.paste_enable_text_deduplication =
+                                            !st.draft.paste_enable_text_deduplication;
+                                        PostAct::Redraw
+                                    }
+                                    ControlId::ChkPasteMoveTop => {
+                                        st.draft.paste_move_to_top_on_use =
+                                            !st.draft.paste_move_to_top_on_use;
+                                        PostAct::Redraw
+                                    }
+                                    ControlId::ChkPasteScroll => {
+                                        st.draft.paste_remember_scroll_position =
+                                            !st.draft.paste_remember_scroll_position;
+                                        PostAct::Redraw
+                                    }
+                                    ControlId::ChkAutoStart => {
+                                        st.auto_start = !st.auto_start;
+                                        PostAct::Redraw
+                                    }
+                                    ControlId::BtnClearClipboard
+                                        if !st.clipboard_clear_feedback =>
+                                    {
+                                        PostAct::ClearClipboard(Rc::clone(
+                                            &st.callbacks.on_clear_clipboard_unpinned,
+                                        ))
+                                    }
+                                    _ => PostAct::Redraw,
+                                }
+                            }
+                        } else {
+                            PostAct::Redraw
+                        }
+                    }
+                    _ => PostAct::Redraw,
+                };
+                (true, post)
+            });
+            if had_press {
+                release_window_capture();
+            }
 
             match act {
                 PostAct::Redraw => render_settings(),
                 PostAct::Close => unsafe {
                     let _ = DestroyWindow(hwnd);
                 },
-                PostAct::Drag => begin_caption_drag_and_clamp(hwnd),
                 PostAct::Preview(cb, mode, opacity, font_sz) => {
                     cb(&mode, opacity, font_sz);
                 }
@@ -1782,6 +2001,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     render_settings();
                 }
                 PostAct::ResetPhrases(paths) => {
+                    render_settings();
                     if confirm_native_yes_no(
                         hwnd,
                         "重置常用短语",
@@ -1807,6 +2027,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
                 PostAct::ClearClipboard(cb) => {
+                    render_settings();
                     if confirm_native_yes_no(
                         hwnd,
                         "清空剪贴板历史",
@@ -1836,6 +2057,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
                 PostAct::OpenPhrases(paths) => {
+                    render_settings();
                     ensure_phrases_file_exists(&paths);
                     let _ = Command::new("notepad.exe").arg(paths.phrases()).spawn();
                 }
@@ -1847,6 +2069,18 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
                 PostAct::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let need_draw = SETTINGS_STATE.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().map(|st| st.pressed.take().is_some()))
+                    .unwrap_or(false)
+            });
+            if need_draw {
+                render_settings();
             }
             LRESULT(0)
         }

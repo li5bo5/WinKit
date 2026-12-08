@@ -12,8 +12,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, 
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, HWND_TOPMOST,
     SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -27,10 +28,11 @@ use crate::ui::gpu::SharedGpu;
 use crate::ui::surface::WindowSurface;
 use crate::ui::tokens::RADIUS_WINDOW;
 use crate::ui::widgets::{
-    RectF, draw_hairline_separator_inset, draw_row_highlight, draw_text, draw_window_shell,
+    RectF, draw_hairline_separator_inset, draw_row_highlight_state, draw_text, draw_window_shell,
 };
 use crate::ui::windows::window_shell::{
-    apply_wm_dpichanged, paint_window, register_window_class, track_mouse_leave,
+    apply_wm_dpichanged, paint_window, register_window_class, release_window_capture,
+    set_window_capture, track_mouse_leave,
 };
 
 const TRAY_MENU_CLASS: PCWSTR = w!("WinKit_TrayContextMenu_v3");
@@ -65,6 +67,7 @@ struct TrayMenuState {
     gpu: Rc<SharedGpu>,
     surface: Option<WindowSurface>,
     hovered_idx: Option<usize>,
+    pressed_idx: Option<usize>,
     opened_at: Instant,
     on_select: Option<Box<dyn FnOnce(TrayMenuAction)>>,
 }
@@ -188,6 +191,7 @@ pub fn show_tray_menu(
             gpu,
             surface,
             hovered_idx: None,
+            pressed_idx: None,
             opened_at: Instant::now(),
             on_select: Some(Box::new(on_select)),
         });
@@ -313,6 +317,7 @@ fn render_tray_menu() {
         let gpu = &st.gpu;
         let p = &st.palette;
         let hovered = st.hovered_idx;
+        let pressed = st.pressed_idx;
 
         let _ = surf.render(gpu, |ctx| {
             draw_window_shell(ctx, menu_w, menu_h, p, false);
@@ -321,19 +326,22 @@ fn render_tray_menu() {
             for (i, (label, action)) in MENU_ITEMS.iter().enumerate() {
                 let rc = item_rect(i, menu_w, item_h);
                 let is_hov = hovered == Some(i);
+                let is_prs = pressed == Some(i) && is_hov;
                 if is_hov {
-                    draw_row_highlight(ctx, rc, false, p);
+                    draw_row_highlight_state(ctx, rc, false, is_prs, false, p);
                 }
-                let text_col = if is_hov && *action == TrayMenuAction::Exit {
+                let is_exit_hot = is_hov && *action == TrayMenuAction::Exit;
+                let text_col = if is_exit_hot {
                     p.error_text
                 } else {
                     p.text_primary
                 };
+                let dy = if is_prs { 0.5 } else { 0.0 };
                 draw_text(
                     ctx,
                     label,
                     &fmt_item,
-                    RectF::new(rc.x + 11.0, rc.y, (rc.w - 18.0).max(20.0), rc.h),
+                    RectF::new(rc.x + 11.0, rc.y + dy, (rc.w - 18.0).max(20.0), rc.h),
                     text_col,
                 );
             }
@@ -489,18 +497,66 @@ unsafe extern "system" fn tray_menu_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let picked = TRAY_MENU_STATE.with(|cell| {
-                let Ok(guard) = cell.try_borrow() else {
-                    return None;
+            let captured = TRAY_MENU_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return false;
                 };
-                let st = guard.as_ref()?;
+                let Some(st) = guard.as_mut() else {
+                    return false;
+                };
                 let scale = st.dpi as f32 / 96.0;
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-                hit_test_item(st, mx, my)
+                if let Some(idx) = hit_test_item(st, mx, my) {
+                    st.hovered_idx = Some(idx);
+                    st.pressed_idx = Some(idx);
+                    true
+                } else {
+                    false
+                }
             });
-            if let Some(idx) = picked {
-                trigger_item_and_close(idx);
+            if captured {
+                set_window_capture(hwnd);
+                render_tray_menu();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (was_pressed, picked) = TRAY_MENU_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return (false, None);
+                };
+                let Some(st) = guard.as_mut() else {
+                    return (false, None);
+                };
+                let Some(prev) = st.pressed_idx.take() else {
+                    return (false, None);
+                };
+                let scale = st.dpi as f32 / 96.0;
+                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let hit = hit_test_item(st, mx, my);
+                (true, (hit == Some(prev)).then_some(prev))
+            });
+            if was_pressed {
+                release_window_capture();
+                if let Some(idx) = picked {
+                    trigger_item_and_close(idx);
+                } else {
+                    render_tray_menu();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let need_draw = TRAY_MENU_STATE.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().map(|st| st.pressed_idx.take().is_some()))
+                    .unwrap_or(false)
+            });
+            if need_draw {
+                render_tray_menu();
             }
             LRESULT(0)
         }

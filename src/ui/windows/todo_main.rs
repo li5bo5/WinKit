@@ -6,18 +6,20 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::Instant;
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetWindowRect, IDC_ARROW, IDC_SIZENWSE, KillTimer,
-    LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterWindowMessageW, SC_MINIMIZE, SIZE_MINIMIZED,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SetCursor, SetTimer, SetWindowPos, ShowWindow, WINDOWPOS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowRect, IDC_ARROW, IDC_SIZENWSE,
+    KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterWindowMessageW, SC_MINIMIZE,
+    SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SetCursor, SetTimer, SetWindowPos, ShowWindow, WINDOWPOS, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SHOWWINDOW, WM_SIZE,
+    WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -43,12 +45,13 @@ use crate::ui::backdrop::apply_window_backdrop;
 use crate::ui::gpu::SharedGpu;
 use crate::ui::surface::WindowSurface;
 use crate::ui::tokens::{
-    H_PAD, RADIUS_WINDOW, SpringTrack, draw_icon_close, draw_icon_passthrough, draw_icon_pin,
-    draw_icon_plus,
+    EmptyGlyph, H_PAD, RADIUS_WINDOW, SpringTrack, draw_icon_close, draw_icon_passthrough,
+    draw_icon_pin, draw_icon_plus,
 };
 use crate::ui::widgets::{
-    RectF, draw_hairline_separator, draw_icon_btn_bg, draw_resize_grip, draw_row_highlight,
-    draw_text, draw_thin_scrollbar, draw_todo_bullet, draw_todo_bullet_hollow, draw_window_shell,
+    RectF, draw_empty_state, draw_hairline_separator, draw_icon_btn_bg, draw_resize_grip,
+    draw_row_highlight, draw_row_highlight_state, draw_text, draw_thin_scrollbar,
+    draw_todo_check_circle, draw_window_shell,
 };
 use crate::ui::windows::todo_edit::{
     active_todo_edit_hwnd, close_todo_edit_dialog, is_todo_edit_open, open_todo_edit_dialog,
@@ -88,6 +91,13 @@ enum TodoTopBtn {
     Pin,
     PassThrough,
     Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TodoPressed {
+    Top(TodoTopBtn),
+    Bullet(usize),
+    Delete(usize),
 }
 
 /// 供偏好设置打开期间暂停穿透自动切换。
@@ -147,6 +157,7 @@ struct TodoMainState {
     hovered_bullet_btn: bool,
     hovered_delete_btn: bool,
     hovered_top_btn: Option<TodoTopBtn>,
+    pressed: Option<TodoPressed>,
     highlight_y: SpringTrack,
     highlight_h: SpringTrack,
     last_anim_tick: Instant,
@@ -273,6 +284,7 @@ pub fn init_todo_main_window(
             hovered_bullet_btn: false,
             hovered_delete_btn: false,
             hovered_top_btn: None,
+            pressed: None,
             highlight_y: SpringTrack::new(gpu_title_h, 24.0),
             highlight_h: SpringTrack::new(34.0, 24.0),
             last_anim_tick: Instant::now(),
@@ -336,6 +348,7 @@ pub fn hide_todo_main_outside_borrow() {
             st.hovered_bullet_btn = false;
             st.hovered_delete_btn = false;
             st.hovered_top_btn = None;
+            st.pressed = None;
             return Some(st.hwnd);
         }
         None
@@ -450,6 +463,7 @@ pub fn apply_todo_settings(settings: AppSettings, palette: ThemePalette) {
             if layout_changed {
                 st.row_heights_dirty = true;
             }
+            st.pressed = None;
             clamp_scroll(st);
             return Some((st.hwnd, st.is_visible, new_layer, st.header_lifted, layer_changed));
         }
@@ -577,6 +591,7 @@ fn restore_item_from_recycle_bin(rec: RecycleBinItem) -> bool {
         let Some(insert_idx) = restore_todo_item(&mut st.items, todo) else {
             return Prep::AlreadyPresent;
         };
+        st.pressed = None;
         st.row_heights_dirty = true;
         ensure_row_heights(st);
         let vp = list_viewport(st);
@@ -629,9 +644,9 @@ pub fn flush_todo_storage() {
     });
 }
 
-/// 左侧小点悬停/点击方框矩形（`22×22`，与右侧删除按钮同尺寸，中心对齐小点）。
+/// 左侧状态圆环悬停/点击方框矩形（`22×22`，与右侧删除按钮同尺寸，中心对齐圆环）。
 fn todo_bullet_btn_rect(ry: f32, rh: f32) -> RectF {
-    let cx = H_PAD + 3.0;
+    let cx = H_PAD + 5.0;
     let cy = ry + rh * 0.5;
     RectF::new((cx - 11.0).max(2.0), cy - 11.0, 22.0, 22.0)
 }
@@ -739,6 +754,87 @@ fn clamp_scroll(st: &mut TodoMainState) {
     st.scroll_offset = st.scroll_offset.clamp(0.0, max_s);
 }
 
+fn snap_row_highlight(st: &mut TodoMainState, row_idx: usize) {
+    ensure_row_heights(st);
+    if let Some(&rh) = st.cached_row_heights.get(row_idx) {
+        let vp = list_viewport(st);
+        let y =
+            vp.y - st.scroll_offset + st.cached_row_heights.iter().take(row_idx).sum::<f32>();
+        st.highlight_y.snap(y);
+        st.highlight_h.snap(rh);
+    }
+}
+
+fn sync_hover_from_cursor(st: &mut TodoMainState) {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(st.hwnd, &mut pt).as_bool() } {
+        let scale = st.dpi as f32 / 96.0;
+        let mx = pt.x as f32 / scale;
+        let my = pt.y as f32 / scale;
+        let (row, bullet, del) = hit_test_todo_row(st, mx, my);
+        st.hovered_row = row;
+        st.hovered_bullet_btn = bullet;
+        st.hovered_delete_btn = del;
+        if let Some(r) = row {
+            snap_row_highlight(st, r);
+        }
+    }
+}
+
+enum DiscretePressHit {
+    Captured,
+    Blocked,
+    Miss,
+}
+
+fn try_capture_discrete_press(
+    st: &mut TodoMainState,
+    mx: f32,
+    my: f32,
+    prefs_open: bool,
+) -> DiscretePressHit {
+    let title_h = st.gpu.content_metrics().title_bar_h;
+    let top_btns = top_button_rects(st.width_dip, title_h);
+    let top_kinds = [
+        TodoTopBtn::Add,
+        TodoTopBtn::Pin,
+        TodoTopBtn::PassThrough,
+        TodoTopBtn::Close,
+    ];
+    for (&kind, rc) in top_kinds.iter().zip(top_btns.iter()) {
+        if rc.contains(mx, my) {
+            if kind == TodoTopBtn::Add && prefs_open {
+                return DiscretePressHit::Blocked;
+            }
+            st.hovered_titlebar = true;
+            st.hovered_top_btn = Some(kind);
+            st.pressed = Some(TodoPressed::Top(kind));
+            return DiscretePressHit::Captured;
+        }
+    }
+
+    let (hit_row, hit_bullet, hit_del) = hit_test_todo_row(st, mx, my);
+    if let Some(row) = hit_row {
+        if hit_bullet {
+            st.hovered_row = Some(row);
+            st.hovered_bullet_btn = true;
+            st.hovered_delete_btn = false;
+            snap_row_highlight(st, row);
+            st.pressed = Some(TodoPressed::Bullet(row));
+            return DiscretePressHit::Captured;
+        }
+        if hit_del {
+            st.hovered_row = Some(row);
+            st.hovered_bullet_btn = false;
+            st.hovered_delete_btn = true;
+            snap_row_highlight(st, row);
+            st.pressed = Some(TodoPressed::Delete(row));
+            return DiscretePressHit::Captured;
+        }
+    }
+    DiscretePressHit::Miss
+}
+
 /// 标记悬停弹簧动画需要运行，返回 `true` 时由调用方在借用外启动 `TIMER_ANIM`。
 fn mark_anim_timer_needed(st: &mut TodoMainState) -> bool {
     if !st.anim_running && (st.highlight_y.is_moving() || st.highlight_h.is_moving()) {
@@ -818,11 +914,12 @@ fn render_todo() {
         let w = st.width_dip;
         let h = st.height_dip;
         let heights = &st.cached_row_heights;
-        let show_top_btns = if st.layer.is_pass_through() {
-            st.header_lifted
-        } else {
-            st.hovered_titlebar
-        };
+        let show_top_btns = matches!(st.pressed, Some(TodoPressed::Top(_)))
+            || if st.layer.is_pass_through() {
+                st.header_lifted
+            } else {
+                st.hovered_titlebar
+            };
 
         let _ = surf.render(gpu, |ctx| {
             draw_window_shell(ctx, w, h, p, st.layer.is_pinned());
@@ -847,10 +944,12 @@ fn render_todo() {
                 ];
                 for (&kind, &rc) in kinds.iter().zip(top_btns.iter()) {
                     let hov = st.hovered_top_btn == Some(kind);
+                    let prs = st.pressed == Some(TodoPressed::Top(kind)) && hov;
                     let is_close = kind == TodoTopBtn::Close;
-                    draw_icon_btn_bg(ctx, rc, hov, is_close, p);
+                    let cy = rc.cy() + if prs { 0.5 } else { 0.0 };
+                    draw_icon_btn_bg(ctx, rc, hov, prs, is_close, p);
                     let icon_col = if is_close && hov {
-                        p.text_on_brand
+                        p.text_on_danger
                     } else if (kind == TodoTopBtn::Pin && st.layer.is_pinned())
                         || (kind == TodoTopBtn::PassThrough && st.layer.is_pass_through())
                     {
@@ -862,13 +961,13 @@ fn render_todo() {
                     };
                     match kind {
                         TodoTopBtn::Add => {
-                            draw_icon_plus(ctx, &gpu.round_stroke, rc.cx(), rc.cy(), icon_col)
+                            draw_icon_plus(ctx, &gpu.round_stroke, rc.cx(), cy, icon_col)
                         }
                         TodoTopBtn::Pin => draw_icon_pin(
                             ctx,
                             &gpu.round_stroke,
                             rc.cx(),
-                            rc.cy(),
+                            cy,
                             st.layer.is_pinned(),
                             icon_col,
                         ),
@@ -876,12 +975,12 @@ fn render_todo() {
                             ctx,
                             &gpu.round_stroke,
                             rc.cx(),
-                            rc.cy(),
+                            cy,
                             st.layer.is_pass_through(),
                             icon_col,
                         ),
                         TodoTopBtn::Close => {
-                            draw_icon_close(ctx, &gpu.round_stroke, rc.cx(), rc.cy(), 4.2, icon_col)
+                            draw_icon_close(ctx, &gpu.round_stroke, rc.cx(), cy, 4.2, icon_col)
                         }
                     }
                 }
@@ -893,13 +992,14 @@ fn render_todo() {
             }
 
             if st.items.is_empty() {
-                let fmt_empty = gpu.fmt_meta_center();
-                draw_text(
+                draw_empty_state(
                     ctx,
+                    gpu,
+                    vp,
+                    EmptyGlyph::Todo,
                     "暂无待办",
-                    &fmt_empty,
-                    RectF::new(H_PAD, vp.y + vp.h * 0.38, w - H_PAD * 2.0, 24.0),
-                    p.text_tertiary,
+                    Some("双击空白处或点右上角 ＋ 新建"),
+                    p,
                 );
             } else {
                 // 单轨高亮背板（仅悬停有效行且非拖拽时显示）
@@ -938,6 +1038,13 @@ fn render_todo() {
                     };
                     let ry = y + shift_y;
                     if ry + rh >= vp.y && ry <= vp.bottom() {
+                        let row_hov = st.hovered_row == Some(i) && active_drag.is_none();
+                        let b_prs = st.pressed == Some(TodoPressed::Bullet(i))
+                            && row_hov
+                            && st.hovered_bullet_btn;
+                        let d_prs = st.pressed == Some(TodoPressed::Delete(i))
+                            && row_hov
+                            && st.hovered_delete_btn;
                         draw_todo_row(
                             ctx,
                             gpu,
@@ -947,9 +1054,11 @@ fn render_todo() {
                             rh,
                             &item.title,
                             item.is_completed,
-                            st.hovered_row == Some(i) && active_drag.is_none(),
-                            st.hovered_bullet_btn,
-                            st.hovered_delete_btn,
+                            row_hov || st.pressed == Some(TodoPressed::Delete(i)),
+                            row_hov && st.hovered_bullet_btn,
+                            b_prs,
+                            row_hov && st.hovered_delete_btn,
+                            d_prs,
                             1.0,
                         );
                         if i + 1 < st.items.len() {
@@ -959,13 +1068,13 @@ fn render_todo() {
                     y += rh;
                 }
 
-                // 顶层绘制正在拖拽的半透明项
+                // 顶层绘制正在拖拽的半透明浮起卡片（带 1px 柔和外框描边增强分离感）
                 if let Some(d) = active_drag
                     && let Some(item) = st.items.get(d.from_idx)
                 {
                     let ry = (vp.y + d.drag_offset_y).clamp(vp.y, (vp.bottom() - d.item_h).max(vp.y));
                     let hl_rc = RectF::new(H_PAD - 6.0, ry, (w - (H_PAD - 6.0) * 2.0).max(20.0), d.item_h);
-                    draw_row_highlight(ctx, hl_rc, true, p);
+                    draw_row_highlight_state(ctx, hl_rc, true, false, true, p);
                     draw_todo_row(
                         ctx,
                         gpu,
@@ -978,7 +1087,9 @@ fn render_todo() {
                         false,
                         false,
                         false,
-                        0.88,
+                        false,
+                        false,
+                        0.90,
                     );
                 }
             }
@@ -1016,34 +1127,31 @@ fn draw_todo_row(
     is_completed: bool,
     is_hovered: bool,
     bullet_hovered: bool,
+    bullet_pressed: bool,
     del_hovered: bool,
+    del_pressed: bool,
     alpha_scale: f32,
 ) {
-    let bullet_cx = H_PAD + 3.0;
+    let bullet_cx = H_PAD + 5.0;
     let bullet_cy = ry + rh * 0.5;
-    // 鼠标移到左侧小点上时，显示与右侧删除按钮同尺寸的 22×22 悬停圆角方框底
-    if is_hovered && bullet_hovered {
+    if bullet_hovered {
         let bullet_rc = todo_bullet_btn_rect(ry, rh);
-        draw_icon_btn_bg(ctx, bullet_rc, true, false, p);
+        draw_icon_btn_bg(ctx, bullet_rc, bullet_hovered, bullet_pressed, false, p);
     }
 
-    let mut bullet_col = if is_completed {
-        p.text_tertiary
-    } else if is_hovered && bullet_hovered {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
-    if !is_hovered || !bullet_hovered {
-        bullet_col.a *= 0.78;
-    }
     let m = gpu.content_metrics();
-    bullet_col.a *= alpha_scale;
-    if is_completed {
-        draw_todo_bullet_hollow(ctx, bullet_cx, bullet_cy, m.bullet_radius, bullet_col);
-    } else {
-        draw_todo_bullet(ctx, bullet_cx, bullet_cy, m.bullet_radius, bullet_col);
-    }
+    draw_todo_check_circle(
+        ctx,
+        gpu,
+        bullet_cx,
+        bullet_cy + if bullet_pressed { 0.5 } else { 0.0 },
+        m.bullet_radius,
+        is_completed,
+        bullet_hovered,
+        bullet_pressed,
+        alpha_scale,
+        p,
+    );
 
     // 文字始终占满整行；已完成态文字淡灰无删除线，悬停删除按钮浮于右侧文字上方
     let text_x = H_PAD + m.todo_text_offset_x;
@@ -1066,15 +1174,15 @@ fn draw_todo_row(
 
     if is_hovered {
         let del_rc = RectF::new(w - H_PAD - 22.0, ry + (rh - 22.0) * 0.5, 22.0, 22.0);
-        draw_icon_btn_bg(ctx, del_rc, del_hovered, true, p);
+        draw_icon_btn_bg(ctx, del_rc, del_hovered, del_pressed, true, p);
         draw_icon_close(
             ctx,
             &gpu.round_stroke,
             del_rc.cx(),
-            del_rc.cy(),
+            del_rc.cy() + if del_pressed { 0.5 } else { 0.0 },
             3.6,
             if del_hovered {
-                p.text_on_brand
+                p.text_on_danger
             } else {
                 p.text_secondary
             },
@@ -1083,7 +1191,7 @@ fn draw_todo_row(
 }
 
 fn toggle_todo_completed_at(index: usize) {
-    let changed = TODO_STATE.with(|cell| {
+    TODO_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(st) = guard.as_mut()
             && toggle_todo_completed(&mut st.items, index).is_some()
@@ -1094,13 +1202,9 @@ fn toggle_todo_completed_at(index: usize) {
             st.hovered_bullet_btn = false;
             st.hovered_delete_btn = false;
             clamp_scroll(st);
-            return true;
         }
-        false
     });
-    if changed {
-        render_todo();
-    }
+    render_todo();
 }
 
 fn delete_todo_at(index: usize) {
@@ -1118,9 +1222,11 @@ fn delete_todo_at(index: usize) {
         ))
     });
     let Some((target, todo_fault, recycle_store, retention_days)) = peek else {
+        render_todo();
         return;
     };
     if todo_fault {
+        render_todo();
         notify_storage_fault("todos.jsonl");
         return;
     }
@@ -1128,6 +1234,7 @@ fn delete_todo_at(index: usize) {
     // 先将待删条目持久化至回收站，确认未熔断且落盘成功后再从待办移除，彻底杜绝双边丢失
     let mut rec_items = recycle_store.load().items;
     if recycle_store.has_read_fault() {
+        render_todo();
         notify_storage_fault("recycle_bin.jsonl");
         return;
     }
@@ -1144,6 +1251,7 @@ fn delete_todo_at(index: usize) {
         );
     }
     if recycle_store.save(&rec_items).is_err() {
+        render_todo();
         return;
     }
 
@@ -1167,6 +1275,8 @@ fn delete_todo_at(index: usize) {
         record_step("Todo", "已删除待办并移入回收站");
         render_todo();
         refresh_todo_history_if_open(None);
+    } else {
+        render_todo();
     }
 }
 
@@ -1199,6 +1309,7 @@ fn open_editor_for(todo_id: Option<String>) {
         st.hovered_bullet_btn = false;
         st.hovered_delete_btn = false;
         st.hovered_top_btn = None;
+        st.pressed = None;
         st.drag = None;
         Some((st.hwnd, st.layer.is_pinned(), Rc::clone(&st.gpu), st.palette, existing))
     });
@@ -1398,7 +1509,7 @@ unsafe extern "system" fn todo_wnd_proc(
                         return None;
                     };
                     let st = guard.as_mut()?;
-                    if !st.layer.is_pass_through() || !st.is_visible {
+                    if !st.layer.is_pass_through() || !st.is_visible || st.pressed.is_some() {
                         return None;
                     }
                     let title_h = st.gpu.content_metrics().title_bar_h;
@@ -1496,6 +1607,9 @@ unsafe extern "system" fn todo_wnd_proc(
                 {
                     st.scroll_offset -= delta * 0.35;
                     clamp_scroll(st);
+                    if st.drag.as_ref().is_none_or(|d| !d.drag_active) {
+                        sync_hover_from_cursor(st);
+                    }
                 }
             });
             render_todo();
@@ -1559,7 +1673,7 @@ unsafe extern "system" fn todo_wnd_proc(
                 }
 
                 let grip = RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0);
-                cursor_resize = !st.layer.is_pinned() && grip.contains(mx, my);
+                cursor_resize = st.pressed.is_none() && !st.layer.is_pinned() && grip.contains(mx, my);
 
                 let title_h = st.gpu.content_metrics().title_bar_h;
                 let new_titlebar =
@@ -1668,148 +1782,86 @@ unsafe extern "system" fn todo_wnd_proc(
             if should_block_owner_input() {
                 return LRESULT(0);
             }
-            enum Action {
+            enum DownAction {
                 None,
-                NewTodo,
-                TogglePin(LayerState),
-                TogglePass(LayerState, bool),
-                Hide,
-                ToggleComplete(usize),
-                Delete(usize),
+                CapturePressed,
                 DragWindow,
                 StartResize,
                 StartItemDrag,
             }
             let action = TODO_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return Action::None;
+                    return DownAction::None;
                 };
                 let Some(st) = guard.as_mut() else {
-                    return Action::None;
+                    return DownAction::None;
                 };
                 let scale = st.dpi as f32 / 96.0;
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let prefs_open = PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed);
 
-                let title_h = st.gpu.content_metrics().title_bar_h;
-                let top_btns = top_button_rects(st.width_dip, title_h);
-                let top_kinds = [
-                    TodoTopBtn::Add,
-                    TodoTopBtn::Pin,
-                    TodoTopBtn::PassThrough,
-                    TodoTopBtn::Close,
-                ];
-                for (&kind, rc) in top_kinds.iter().zip(top_btns.iter()) {
-                    if rc.contains(mx, my) {
-                        return match kind {
-                            TodoTopBtn::Add => {
-                                // 偏好设置打开期间禁止唤出新建待办窗（与双击空白区一致）
-                                if PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed) {
-                                    Action::None
-                                } else {
-                                    Action::NewTodo
-                                }
-                            }
-                            TodoTopBtn::Pin => {
-                                st.layer.toggle_pinned();
-                                if !st.layer.is_pass_through() {
-                                    st.header_lifted = false;
-                                }
-                                IS_PINNED_ATOM.store(st.layer.is_pinned(), Ordering::Relaxed);
-                                Action::TogglePin(st.layer)
-                            }
-                            TodoTopBtn::PassThrough => {
-                                st.layer.toggle_pass_through();
-                                st.header_lifted = st.layer.is_pass_through();
-                                IS_PINNED_ATOM.store(st.layer.is_pinned(), Ordering::Relaxed);
-                                Action::TogglePass(st.layer, st.header_lifted)
-                            }
-                            TodoTopBtn::Close => Action::Hide,
-                        };
-                    }
+                match try_capture_discrete_press(st, mx, my, prefs_open) {
+                    DiscretePressHit::Captured => return DownAction::CapturePressed,
+                    DiscretePressHit::Blocked => return DownAction::None,
+                    DiscretePressHit::Miss => {}
                 }
 
                 let grip = RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0);
                 if !st.layer.is_pinned() && grip.contains(mx, my) {
                     st.resize.begin(st.width_dip, st.height_dip);
-                    return Action::StartResize;
+                    return DownAction::StartResize;
                 }
 
-                let (hit_row, hit_bullet, hit_del) = hit_test_todo_row(st, mx, my);
-                if let Some(row) = hit_row {
-                    if hit_bullet {
-                        return Action::ToggleComplete(row);
-                    }
-                    if hit_del {
-                        return Action::Delete(row);
-                    }
-                    if let Some(&ih) = st.cached_row_heights.get(row) {
-                        let vp = list_viewport(st);
-                        let row_top = vp.y - st.scroll_offset
-                            + st.cached_row_heights.iter().take(row).sum::<f32>();
-                        let grab_offset = (my - row_top).clamp(0.0, ih);
-                        st.drag = Some(DragOrderState {
-                            from_idx: row,
-                            target_idx: row,
-                            start_mouse_y_dip: my,
-                            grab_offset_in_row: grab_offset,
-                            drag_active: false,
-                            drag_offset_y: (row_top - vp.y).max(0.0),
-                            item_h: ih,
-                            last_mouse_y_dip: my,
-                        });
-                        return Action::StartItemDrag;
-                    }
+                let (hit_row, _, _) = hit_test_todo_row(st, mx, my);
+                if let Some(row) = hit_row
+                    && let Some(&ih) = st.cached_row_heights.get(row)
+                {
+                    let vp = list_viewport(st);
+                    let row_top = vp.y - st.scroll_offset
+                        + st.cached_row_heights.iter().take(row).sum::<f32>();
+                    let grab_offset = (my - row_top).clamp(0.0, ih);
+                    st.drag = Some(DragOrderState {
+                        from_idx: row,
+                        target_idx: row,
+                        start_mouse_y_dip: my,
+                        grab_offset_in_row: grab_offset,
+                        drag_active: false,
+                        drag_offset_y: (row_top - vp.y).max(0.0),
+                        item_h: ih,
+                        last_mouse_y_dip: my,
+                    });
+                    return DownAction::StartItemDrag;
                 }
 
+                let title_h = st.gpu.content_metrics().title_bar_h;
                 if my <= title_h {
-                    return Action::DragWindow;
+                    return DownAction::DragWindow;
                 }
-                Action::None
+                DownAction::None
             });
 
             match action {
-                Action::NewTodo => open_editor_for(None),
-                Action::TogglePin(layer) => {
-                    sync_todo_layer_outside_borrow(hwnd, layer, false, false, false);
-                    if !layer.is_pass_through() {
-                        unsafe {
-                            let _ = KillTimer(Some(hwnd), TIMER_PASSTHROUGH);
-                        }
-                    }
-                    persist_layer_and_bounds_silent();
+                DownAction::CapturePressed => {
+                    set_window_capture(hwnd);
                     render_todo();
                 }
-                Action::TogglePass(layer, lifted) => {
-                    sync_todo_layer_outside_borrow(hwnd, layer, lifted, false, false);
-                    unsafe {
-                        if layer.is_pass_through() {
-                            let _ = SetTimer(Some(hwnd), TIMER_PASSTHROUGH, 40, None);
-                        } else {
-                            let _ = KillTimer(Some(hwnd), TIMER_PASSTHROUGH);
-                        }
-                    }
-                    persist_layer_and_bounds_silent();
-                    render_todo();
-                }
-                Action::Hide => hide_todo_main_outside_borrow(),
-                Action::ToggleComplete(idx) => toggle_todo_completed_at(idx),
-                Action::Delete(idx) => delete_todo_at(idx),
-                Action::StartResize | Action::StartItemDrag => set_window_capture(hwnd),
-                Action::DragWindow => {
+                DownAction::StartResize | DownAction::StartItemDrag => set_window_capture(hwnd),
+                DownAction::DragWindow => {
                     begin_caption_drag_and_clamp(hwnd);
                     persist_layer_and_bounds_silent();
                 }
-                Action::None => {}
+                DownAction::None => {}
             }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            if PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed) || should_block_owner_input() {
+            if should_block_owner_input() {
                 return LRESULT(0);
             }
             enum DblAct {
                 None,
+                CapturePressed,
                 Edit(String),
                 Create,
             }
@@ -1822,18 +1874,23 @@ unsafe extern "system" fn todo_wnd_proc(
                 };
                 // 清理前一次单击可能挂起的未激活拖拽态
                 st.drag = None;
+                st.pressed = None;
                 let scale = st.dpi as f32 / 96.0;
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let prefs_open = PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed);
 
-                let vp = list_viewport(st);
-                if !vp.contains(mx, my) {
+                // 快速连击顶栏按钮/完成圆环/删除键时照常响应按下态，不吞第 2 击
+                match try_capture_discrete_press(st, mx, my, prefs_open) {
+                    DiscretePressHit::Captured => return DblAct::CapturePressed,
+                    DiscretePressHit::Blocked => return DblAct::None,
+                    DiscretePressHit::Miss => {}
+                }
+
+                if prefs_open || !list_viewport(st).contains(mx, my) {
                     return DblAct::None;
                 }
-                let (hit_row, hit_bullet, hit_del) = hit_test_todo_row(st, mx, my);
-                if hit_bullet || hit_del {
-                    return DblAct::None;
-                }
+                let (hit_row, _, _) = hit_test_todo_row(st, mx, my);
                 match hit_row.and_then(|idx| st.items.get(idx).map(|it| it.id.clone())) {
                     Some(id) => DblAct::Edit(id),
                     None => DblAct::Create,
@@ -1842,11 +1899,20 @@ unsafe extern "system" fn todo_wnd_proc(
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_DRAG_SCROLL);
             }
-            release_window_capture();
             match act {
-                DblAct::Edit(id) => open_editor_for(Some(id)),
-                DblAct::Create => open_editor_for(None),
-                DblAct::None => {}
+                DblAct::CapturePressed => {
+                    set_window_capture(hwnd);
+                    render_todo();
+                }
+                DblAct::Edit(id) => {
+                    release_window_capture();
+                    open_editor_for(Some(id));
+                }
+                DblAct::Create => {
+                    release_window_capture();
+                    open_editor_for(None);
+                }
+                DblAct::None => release_window_capture(),
             }
             LRESULT(0)
         }
@@ -1854,13 +1920,89 @@ unsafe extern "system" fn todo_wnd_proc(
             if should_block_owner_input() {
                 return LRESULT(0);
             }
-            let (was_resizing, had_active_drag) = TODO_STATE.with(|cell| {
+            enum UpAction {
+                None,
+                Redraw,
+                NewTodo,
+                TogglePin(LayerState),
+                TogglePass(LayerState, bool),
+                Hide,
+                ToggleComplete(usize),
+                Delete(usize),
+            }
+            let (was_resizing, had_active_drag, up_action) = TODO_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return (false, false);
+                    return (false, false, UpAction::None);
                 };
                 let Some(st) = guard.as_mut() else {
-                    return (false, false);
+                    return (false, false, UpAction::None);
                 };
+                let scale = st.dpi as f32 / 96.0;
+                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+
+                if let Some(pressed) = st.pressed.take() {
+                    let act = match pressed {
+                        TodoPressed::Top(kind) => {
+                            let title_h = st.gpu.content_metrics().title_bar_h;
+                            let top_btns = top_button_rects(st.width_dip, title_h);
+                            let idx = match kind {
+                                TodoTopBtn::Add => 0,
+                                TodoTopBtn::Pin => 1,
+                                TodoTopBtn::PassThrough => 2,
+                                TodoTopBtn::Close => 3,
+                            };
+                            if top_btns[idx].contains(mx, my) {
+                                match kind {
+                                    TodoTopBtn::Add => {
+                                        if PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed) {
+                                            UpAction::Redraw
+                                        } else {
+                                            UpAction::NewTodo
+                                        }
+                                    }
+                                    TodoTopBtn::Pin => {
+                                        st.layer.toggle_pinned();
+                                        if !st.layer.is_pass_through() {
+                                            st.header_lifted = false;
+                                        }
+                                        IS_PINNED_ATOM
+                                            .store(st.layer.is_pinned(), Ordering::Relaxed);
+                                        UpAction::TogglePin(st.layer)
+                                    }
+                                    TodoTopBtn::PassThrough => {
+                                        st.layer.toggle_pass_through();
+                                        st.header_lifted = st.layer.is_pass_through();
+                                        IS_PINNED_ATOM
+                                            .store(st.layer.is_pinned(), Ordering::Relaxed);
+                                        UpAction::TogglePass(st.layer, st.header_lifted)
+                                    }
+                                    TodoTopBtn::Close => UpAction::Hide,
+                                }
+                            } else {
+                                UpAction::Redraw
+                            }
+                        }
+                        TodoPressed::Bullet(row) => {
+                            let (hr, hb, _) = hit_test_todo_row(st, mx, my);
+                            if hr == Some(row) && hb {
+                                UpAction::ToggleComplete(row)
+                            } else {
+                                UpAction::Redraw
+                            }
+                        }
+                        TodoPressed::Delete(row) => {
+                            let (hr, _, hd) = hit_test_todo_row(st, mx, my);
+                            if hr == Some(row) && hd {
+                                UpAction::Delete(row)
+                            } else {
+                                UpAction::Redraw
+                            }
+                        }
+                    };
+                    return (false, false, act);
+                }
+
                 let was_r = st.resize.finish();
                 if was_r {
                     st.row_heights_dirty = true;
@@ -1881,7 +2023,7 @@ unsafe extern "system" fn todo_wnd_proc(
                         st.todo_store.queue_save(st.items.clone(), TODO_DEBOUNCE_MS);
                     }
                 }
-                (was_r, active_drag)
+                (was_r, active_drag, UpAction::None)
             });
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_DRAG_SCROLL);
@@ -1890,9 +2032,43 @@ unsafe extern "system" fn todo_wnd_proc(
             if was_resizing {
                 persist_layer_and_bounds_silent();
             }
-            // 哪怕拖回原位松手也必须重绘以擦除半透明浮动拖拽层
-            if had_active_drag || was_resizing {
-                render_todo();
+            match up_action {
+                UpAction::NewTodo => {
+                    render_todo();
+                    open_editor_for(None);
+                }
+                UpAction::TogglePin(layer) => {
+                    sync_todo_layer_outside_borrow(hwnd, layer, false, false, false);
+                    if !layer.is_pass_through() {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_PASSTHROUGH);
+                        }
+                    }
+                    persist_layer_and_bounds_silent();
+                    render_todo();
+                }
+                UpAction::TogglePass(layer, lifted) => {
+                    sync_todo_layer_outside_borrow(hwnd, layer, lifted, false, false);
+                    unsafe {
+                        if layer.is_pass_through() {
+                            let _ = SetTimer(Some(hwnd), TIMER_PASSTHROUGH, 40, None);
+                        } else {
+                            let _ = KillTimer(Some(hwnd), TIMER_PASSTHROUGH);
+                        }
+                    }
+                    persist_layer_and_bounds_silent();
+                    render_todo();
+                }
+                UpAction::Hide => hide_todo_main_outside_borrow(),
+                UpAction::ToggleComplete(idx) => toggle_todo_completed_at(idx),
+                UpAction::Delete(idx) => delete_todo_at(idx),
+                UpAction::Redraw => render_todo(),
+                UpAction::None => {
+                    // 哪怕拖回原位松手也必须重绘以擦除半透明浮动拖拽层
+                    if had_active_drag || was_resizing {
+                        render_todo();
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -1909,7 +2085,8 @@ unsafe extern "system" fn todo_wnd_proc(
                     st.row_heights_dirty = true;
                 }
                 let was_d = st.drag.take().is_some_and(|d| d.drag_active);
-                was_r || was_d
+                let was_p = st.pressed.take().is_some();
+                was_r || was_d || was_p
             });
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_DRAG_SCROLL);

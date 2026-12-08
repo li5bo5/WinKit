@@ -24,13 +24,14 @@ use crate::ui::backdrop::apply_window_backdrop;
 use crate::ui::gpu::SharedGpu;
 use crate::ui::surface::WindowSurface;
 use crate::ui::tokens::{H_PAD, RADIUS_WINDOW};
-use crate::ui::widgets::{RectF, draw_card, draw_text, draw_window_shell};
+use crate::ui::widgets::{RectF, draw_card, draw_card_divider, draw_text, draw_window_shell};
 use crate::ui::windows::window_shell::{
     apply_wm_dpichanged, begin_caption_drag_and_clamp, center_rect_on_primary_px, paint_window,
     register_window_class, sync_window_dpi_size, track_mouse_leave,
 };
 
 const ABOUT_CLASS: PCWSTR = w!("WinKit_AboutWindow_v3");
+const ABOUT_REPO_URL: &str = "github.com/li5bo5/WinKit";
 const INACTIVE_GRACE_MS: u64 = 250;
 
 struct AboutState {
@@ -196,6 +197,26 @@ fn ensure_class_registered() {
     });
 }
 
+fn compute_about_card_columns(
+    gpu: &SharedGpu,
+    fmt_sm: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
+    card_x: f32,
+    card_w: f32,
+    pad_x: f32,
+) -> (f32, f32, f32, f32, f32) {
+    let label_x = card_x + pad_x;
+    let label_w = gpu
+        .measure_text_width("项目仓库", fmt_sm)
+        .max(gpu.measure_text_width("开源协议", fmt_sm))
+        .ceil()
+        .max(48.0)
+        + 2.0;
+    let val_x = label_x + label_w + 8.0;
+    let val_right = card_x + card_w - pad_x;
+    let val_max_w = (val_right - val_x).max(60.0);
+    (label_x, label_w, val_x, val_right, val_max_w)
+}
+
 fn render_about() {
     ABOUT_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -215,7 +236,6 @@ fn render_about() {
         let fmt_lg = st.gpu.fmt_heading_lg();
         let fmt_sm = st.gpu.fmt_body_sm();
         let fmt_sm_right = st.gpu.fmt_body_sm_right();
-        let fmt_sm_bold = st.gpu.fmt_body_sm_bold();
         let fmt_meta_center = st.gpu.fmt_meta_center();
 
         let scale_k = h / 190.0;
@@ -225,7 +245,7 @@ fn render_about() {
         let badge_h = (18.0 * scale_k).round().max(17.0);
         let gap = 8.0;
         let start_x = ((w - (w_brand + gap + badge_w)) * 0.5).max(H_PAD);
-        let title_y = (16.0 * scale_k).round();
+        let title_y = (14.0 * scale_k).round();
         let title_h = (28.0 * scale_k).round();
         let badge_rc = RectF::new(
             start_x + w_brand + gap,
@@ -236,27 +256,27 @@ fn render_about() {
 
         let card_x = H_PAD;
         let card_w = w - H_PAD * 2.0;
-        let row_h = (22.0 * scale_k).round().max(20.0);
-        let card_pad_y = (8.0 * scale_k).round().max(7.0);
-        let card_y = (52.0 * scale_k).round();
+        let pad_x = 12.0;
+        let row_h = (28.0 * scale_k).round().max(24.0);
+        let card_pad_y = (4.0 * scale_k).round().max(3.0);
+        let card_y = (50.0 * scale_k).round();
         let card_h = row_h * 3.0 + card_pad_y * 2.0;
         let card_rc = RectF::new(card_x, card_y, card_w, card_h);
 
-        let label_x = card_x + 10.0;
-        let label_w = (card_w * 0.28).round();
-        let val_x = label_x + label_w + 8.0;
-        let val_max_w = (card_rc.right() - val_x - 10.0).max(60.0);
+        let (label_x, label_w, val_x, val_right, val_max_w) =
+            compute_about_card_columns(&st.gpu, &fmt_sm, card_x, card_w, pad_x);
         let y1 = card_y + card_pad_y;
         let y2 = y1 + row_h;
         let y3 = y2 + row_h;
 
-        let url_text = "github.com/li5bo5/WinKit";
+        let url_text = ABOUT_REPO_URL;
         let link_w = st
             .gpu
             .measure_text_width(url_text, &fmt_sm)
             .ceil()
-            .clamp(60.0, val_max_w);
-        let computed_link_rect = RectF::new(val_x, y2, link_w + 2.0, row_h);
+            .min(val_max_w);
+        let link_x = (val_right - link_w).max(val_x);
+        let computed_link_rect = RectF::new(link_x, y2, (val_right - link_x).max(1.0), row_h);
         st.link_rect = computed_link_rect;
 
         let Some(surf) = st.surface.as_mut() else {
@@ -296,40 +316,42 @@ fn render_about() {
             }
             draw_text(ctx, &version_str, &fmt_meta_center, badge_rc, p.accent_text);
 
-            // 中部统一风格信息卡片
+            // 中部 Win11 原生属性卡（左标签 + 右数值 + 极淡行间微分隔线）
             draw_card(ctx, card_rc, p);
-            draw_text(ctx, "作者:", &fmt_sm_right, RectF::new(label_x, y1, label_w, row_h), p.text_secondary);
-            draw_text(ctx, "li5bo5", &fmt_sm_bold, RectF::new(val_x, y1, val_max_w, row_h), p.text_primary);
+            draw_text(ctx, "作者", &fmt_sm, RectF::new(label_x, y1, label_w, row_h), p.text_secondary);
+            draw_text(ctx, "li5bo5", &fmt_sm_right, RectF::new(val_x, y1, val_max_w, row_h), p.text_primary);
+            draw_card_divider(ctx, y2, label_x, val_right, p);
 
-            draw_text(ctx, "项目地址:", &fmt_sm_right, RectF::new(label_x, y2, label_w, row_h), p.text_secondary);
+            draw_text(ctx, "项目仓库", &fmt_sm, RectF::new(label_x, y2, label_w, row_h), p.text_secondary);
             let link_col = if hovered {
                 p.brand_hover
             } else {
                 p.accent_text
             };
-            draw_text(ctx, url_text, &fmt_sm, computed_link_rect, link_col);
+            draw_text(ctx, url_text, &fmt_sm_right, RectF::new(val_x, y2, val_max_w, row_h), link_col);
             unsafe {
                 if let Ok(b) = ctx.CreateSolidColorBrush(&link_col, None) {
-                    let line_y = (computed_link_rect.y + row_h * 0.84).floor() + 0.5;
+                    let line_y = (computed_link_rect.y + row_h * 0.78).floor() + 0.5;
                     ctx.DrawLine(
                         Vector2 { X: computed_link_rect.x, Y: line_y },
-                        Vector2 { X: computed_link_rect.x + link_w, Y: line_y },
+                        Vector2 { X: computed_link_rect.right(), Y: line_y },
                         &b,
                         1.0,
                         None,
                     );
                 }
             }
+            draw_card_divider(ctx, y3, label_x, val_right, p);
 
-            draw_text(ctx, "开源协议:", &fmt_sm_right, RectF::new(label_x, y3, label_w, row_h), p.text_secondary);
-            draw_text(ctx, "AGPL-3.0", &fmt_sm_bold, RectF::new(val_x, y3, val_max_w, row_h), p.text_primary);
+            draw_text(ctx, "开源协议", &fmt_sm, RectF::new(label_x, y3, label_w, row_h), p.text_secondary);
+            draw_text(ctx, "AGPL-3.0", &fmt_sm_right, RectF::new(val_x, y3, val_max_w, row_h), p.text_primary);
 
             // 底部版权信息
             draw_text(
                 ctx,
                 "© 2026 li5bo5. All Rights Reserved.",
                 &fmt_meta_center,
-                RectF::new(H_PAD, (h - 32.0 * scale_k).round(), w - H_PAD * 2.0, (18.0 * scale_k).round()),
+                RectF::new(H_PAD, (h - 29.0 * scale_k).round(), w - H_PAD * 2.0, (18.0 * scale_k).round()),
                 p.text_tertiary,
             );
         });
@@ -486,5 +508,40 @@ unsafe extern "system" fn about_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::model::{
+        FONT_SIZE_EXTRA_LARGE, FONT_SIZE_LARGE, FONT_SIZE_SMALL, FONT_SIZE_STANDARD,
+    };
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+    #[test]
+    fn repo_url_fits_without_clipping_across_all_font_presets() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let gpu = SharedGpu::new_warp().expect("WARP SharedGpu 初始化失败");
+        for sz in [
+            FONT_SIZE_SMALL,
+            FONT_SIZE_STANDARD,
+            FONT_SIZE_LARGE,
+            FONT_SIZE_EXTRA_LARGE,
+        ] {
+            let _ = gpu.set_content_font_size(sz);
+            let m = gpu.content_metrics();
+            let fmt_sm = gpu.fmt_body_sm();
+            let card_w = m.about_w - H_PAD * 2.0;
+            let (_, _, _, _, val_max_w) =
+                compute_about_card_columns(&gpu, &fmt_sm, H_PAD, card_w, 12.0);
+            let url_w = gpu.measure_text_width(ABOUT_REPO_URL, &fmt_sm).ceil();
+            assert!(
+                url_w <= val_max_w,
+                "font preset {sz}: url width {url_w} exceeds val_max_w {val_max_w}"
+            );
+        }
     }
 }

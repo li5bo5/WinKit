@@ -11,10 +11,9 @@ use std::thread;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap1,
-    ID2D1DeviceContext,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -68,10 +67,13 @@ use crate::storage::paths::AppPaths;
 use crate::ui::backdrop::apply_window_backdrop;
 use crate::ui::gpu::{ContentTypography, SharedGpu};
 use crate::ui::surface::WindowSurface;
-use crate::ui::tokens::{H_PAD, RADIUS_WINDOW, draw_icon_close, draw_icon_pin};
+use crate::ui::tokens::{
+    EmptyGlyph, H_PAD, RADIUS_WINDOW, draw_icon_close, draw_icon_pin, draw_icon_search,
+};
 use crate::ui::widgets::{
-    RectF, draw_hairline_separator, draw_icon_btn_bg, draw_input_frame, draw_resize_grip,
-    draw_row_highlight, draw_text, draw_thin_scrollbar, draw_window_shell,
+    RectF, draw_empty_state, draw_hairline_separator, draw_icon_btn_bg, draw_input_frame,
+    draw_resize_grip, draw_rounded_bitmap, draw_row_highlight, draw_selection_pill, draw_text,
+    draw_thin_scrollbar, draw_window_shell,
 };
 use crate::ui::windows::window_shell::{
     ResizeSession, apply_wm_dpichanged, begin_caption_drag_and_clamp, notify_storage_fault,
@@ -83,7 +85,8 @@ const CLIP_CLASS: PCWSTR = w!("WinKit_ClipboardWindow_v3");
 const DEFAULT_W: f32 = 300.0;
 const DEFAULT_H: f32 = 420.0;
 const MIN_H: f32 = 300.0;
-const SEARCH_PAD_X: f32 = 8.0;
+const SEARCH_PAD_LEFT: f32 = 22.0;
+const SEARCH_PAD_RIGHT: f32 = 7.0;
 const BOTTOM_GRIP_H: f32 = 14.0;
 const CLIP_DEBOUNCE_MS: u64 = 500;
 const CLIP_CLEAR_DEBOUNCE_MS: u64 = 200;
@@ -108,6 +111,12 @@ enum RowBtn {
 enum TopBtn {
     PinWindow,
     Close,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClipPressed {
+    Top(TopBtn),
+    RowAction(String, RowBtn),
 }
 
 static CLIP_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -154,7 +163,9 @@ struct ClipboardState {
     hovered_visible_idx: Option<usize>,
     hovered_row_btn: Option<RowBtn>,
     hovered_top_btn: Option<TopBtn>,
+    pressed: Option<ClipPressed>,
     scroll_offset: f32,
+    user_resized: bool,
     resize: ResizeSession,
 }
 
@@ -261,7 +272,9 @@ pub fn init_clipboard_window(
             hovered_visible_idx: None,
             hovered_row_btn: None,
             hovered_top_btn: None,
+            pressed: None,
             scroll_offset: 0.0,
+            user_resized: false,
             resize: ResizeSession::new(),
         });
     });
@@ -317,6 +330,7 @@ pub fn show_clipboard_at_mouse() {
         st.hovered_top_btn = None;
         st.hovered_visible_idx = None;
         st.hovered_row_btn = None;
+        st.pressed = None;
         st.search_focused = !no_act;
         if !st.settings.paste_remember_scroll_position {
             st.scroll_offset = 0.0;
@@ -327,9 +341,11 @@ pub fn show_clipboard_at_mouse() {
         }
 
         let m = st.gpu.content_metrics();
-        if st.width_dip < m.clip_min_w {
-            st.width_dip = m.clip_min_w;
-        }
+        st.width_dip = if st.user_resized {
+            st.width_dip.max(m.clip_min_w)
+        } else {
+            DEFAULT_W.max(m.clip_min_w)
+        };
         let pw = (st.width_dip * scale).round() as i32;
         let ph = (st.height_dip * scale).round() as i32;
         let offset_px = (10.0 * scale).round() as i32;
@@ -405,6 +421,7 @@ pub fn hide_clipboard_window() {
         st.hovered_top_btn = None;
         st.hovered_visible_idx = None;
         st.hovered_row_btn = None;
+        st.pressed = None;
         st.search.set_focus(false);
         // 清空全部 GPU 缩略图纹理与 DXGI 交换链
         st.thumb_cache.clear();
@@ -556,6 +573,32 @@ pub fn handle_clipboard_no_activate_lost() {
     }
 }
 
+fn sync_clipboard_width_for_metrics(
+    st: &mut ClipboardState,
+    m: ContentTypography,
+    scale: f32,
+) -> Option<(i32, i32)> {
+    let target_w = if st.user_resized {
+        st.width_dip.max(m.clip_min_w)
+    } else {
+        DEFAULT_W.max(m.clip_min_w)
+    };
+    if (target_w - st.width_dip).abs() < 0.5 {
+        return None;
+    }
+    st.width_dip = target_w;
+    if st.is_visible {
+        let pw = (st.width_dip * scale).round().max(1.0) as i32;
+        let ph = (st.height_dip * scale).round().max(1.0) as i32;
+        if let Some(surf) = st.surface.as_mut() {
+            let _ = surf.ensure_sized(&st.gpu, pw as u32, ph as u32, st.dpi, RADIUS_WINDOW);
+        }
+        Some((pw, ph))
+    } else {
+        None
+    }
+}
+
 /// 仅刷新剪贴板窗口主题色板与内容字号（用于实时预览与系统配色变更，不触发图片清理也不重置 400ms 轮询）。
 pub fn update_clipboard_theme(palette: ThemePalette) {
     let info = CLIP_STATE.with(|cell| {
@@ -566,18 +609,7 @@ pub fn update_clipboard_theme(palette: ThemePalette) {
         st.palette = palette;
         let m = st.gpu.content_metrics();
         let scale = st.dpi as f32 / 96.0;
-        let mut resize_phys = None;
-        if st.width_dip < m.clip_min_w {
-            st.width_dip = m.clip_min_w;
-            if st.is_visible {
-                let pw = (st.width_dip * scale).round().max(1.0) as i32;
-                let ph = (st.height_dip * scale).round().max(1.0) as i32;
-                if let Some(surf) = st.surface.as_mut() {
-                    let _ = surf.ensure_sized(&st.gpu, pw as u32, ph as u32, st.dpi, RADIUS_WINDOW);
-                }
-                resize_phys = Some((pw, ph));
-            }
-        }
+        let resize_phys = sync_clipboard_width_for_metrics(st, m, scale);
         st.search.set_font_dip(m.search_font);
         st.search.set_bounds_and_theme(
             search_inner_rect_px(st.width_dip, scale, m),
@@ -622,18 +654,7 @@ pub fn apply_clipboard_settings(settings: AppSettings, palette: ThemePalette) {
         let save_job = (!evicted.is_empty()).then(|| (Arc::clone(&st.storage), st.items.clone()));
         let m = st.gpu.content_metrics();
         let scale = st.dpi as f32 / 96.0;
-        let mut resize_phys = None;
-        if st.width_dip < m.clip_min_w {
-            st.width_dip = m.clip_min_w;
-            if st.is_visible {
-                let pw = (st.width_dip * scale).round().max(1.0) as i32;
-                let ph = (st.height_dip * scale).round().max(1.0) as i32;
-                if let Some(surf) = st.surface.as_mut() {
-                    let _ = surf.ensure_sized(&st.gpu, pw as u32, ph as u32, st.dpi, RADIUS_WINDOW);
-                }
-                resize_phys = Some((pw, ph));
-            }
-        }
+        let resize_phys = sync_clipboard_width_for_metrics(st, m, scale);
         st.search.set_font_dip(m.search_font);
         st.search.set_bounds_and_theme(
             search_inner_rect_px(st.width_dip, scale, m),
@@ -1176,7 +1197,18 @@ fn search_frame_rect(w_dip: f32, m: ContentTypography) -> RectF {
 
 fn search_inner_rect_px(w_dip: f32, scale: f32, m: ContentTypography) -> RECT {
     let f = search_frame_rect(w_dip, m);
-    compute_single_line_centered_rect_px(f.x, f.y, f.w, f.h, m.search_font, SEARCH_PAD_X, scale)
+    let mut rc = compute_single_line_centered_rect_px(
+        f.x,
+        f.y,
+        f.w,
+        f.h,
+        m.search_font,
+        SEARCH_PAD_RIGHT,
+        scale,
+    );
+    let left_px = ((f.x + SEARCH_PAD_LEFT) * scale).round() as i32;
+    rc.left = left_px.min(rc.right - 10);
+    rc
 }
 
 fn top_btn_rects(w_dip: f32, title_h: f32) -> [RectF; 2] {
@@ -1361,56 +1393,48 @@ fn draw_clip_row(
     is_sel: bool,
     search_focused: bool,
     hovered_row_btn: Option<RowBtn>,
+    pressed_row_btn: Option<RowBtn>,
     draw_bottom_sep: bool,
 ) {
+    let row_rc = RectF::new(H_PAD - 6.0, y + 1.0, w - (H_PAD - 6.0) * 2.0, rh - 2.0);
     if is_hov || is_sel {
         draw_row_highlight(
             ctx,
-            RectF::new(H_PAD - 6.0, y + 1.0, w - (H_PAD - 6.0) * 2.0, rh - 2.0),
+            row_rc,
             is_sel && (!is_hov || !search_focused),
             p,
         );
     }
+    if is_sel {
+        draw_selection_pill(ctx, row_rc, p);
+    }
 
-    // 非悬停且已置顶条目右侧留出弱化常驻小图钉位置，避免压字
-    let right_reserve = if !is_hov && item.is_pinned { 20.0 } else { 0.0 };
-    let content_x = H_PAD;
-    let content_w = (w - H_PAD * 2.0 - right_reserve).max(40.0);
+    // 非悬停且已置顶条目右侧留出弱化常驻小图钉位置，避免压字；左侧留出 2 DIP 与 Selection Pill 呼吸间距
+    let show_actions = is_hov || pressed_row_btn.is_some();
+    let right_reserve = if !show_actions && item.is_pinned { 20.0 } else { 0.0 };
+    let content_x = H_PAD + 2.0;
+    let content_w = (w - H_PAD - content_x - right_reserve).max(40.0);
 
     if item.is_image() {
         if let Some(bmp) = thumb_cache.get(&item.id) {
-            unsafe {
-                let sz = bmp.GetSize();
-                let draw_h = 54.0f32;
-                let draw_w = ((sz.width / sz.height.max(1.0)) * draw_h)
-                    .clamp(16.0, 140.0)
-                    .min(content_w);
-                let dst = D2D_RECT_F {
-                    left: content_x,
-                    top: y + 6.0,
-                    right: content_x + draw_w,
-                    bottom: y + 6.0 + draw_h,
-                };
-                ctx.DrawBitmap(
-                    bmp,
-                    Some(&dst),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    None,
-                    None,
+            let sz = unsafe { bmp.GetSize() };
+            let draw_h = 54.0f32;
+            let draw_w = ((sz.width / sz.height.max(1.0)) * draw_h)
+                .clamp(16.0, 140.0)
+                .min(content_w);
+            let dst = RectF::new(content_x, y + 6.0, draw_w, draw_h);
+            draw_rounded_bitmap(ctx, bmp, dst, 4.5, p);
+            let meta_x = content_x + draw_w + 8.0;
+            let meta_w = (w - H_PAD - right_reserve - meta_x).max(0.0);
+            if meta_w > 30.0 {
+                let fmt_meta = gpu.fmt_meta();
+                draw_text(
+                    ctx,
+                    &item.display_text(),
+                    &fmt_meta,
+                    RectF::new(meta_x, y + 6.0, meta_w, draw_h),
+                    p.text_secondary,
                 );
-                let meta_x = content_x + draw_w + 8.0;
-                let meta_w = (w - H_PAD - right_reserve - meta_x).max(0.0);
-                if meta_w > 30.0 {
-                    let fmt_meta = gpu.fmt_meta();
-                    draw_text(
-                        ctx,
-                        &item.display_text(),
-                        &fmt_meta,
-                        RectF::new(meta_x, y + 6.0, meta_w, draw_h),
-                        p.text_secondary,
-                    );
-                }
             }
         } else {
             let fmt_clip = gpu.fmt_clip_wrap();
@@ -1435,17 +1459,19 @@ fn draw_clip_row(
     }
 
     // 右侧操作区：悬停时显示置顶/删除按钮；非悬停时已置顶条目常驻弱化小图钉标识
-    if is_hov {
+    if show_actions {
         let del_rc = RectF::new(w - H_PAD - 22.0, y + (rh - 22.0) * 0.5, 22.0, 22.0);
         let pin_rc = RectF::new(del_rc.x - 24.0, del_rc.y, 22.0, 22.0);
-        let pin_hov = hovered_row_btn == Some(RowBtn::Pin);
-        let del_hov = hovered_row_btn == Some(RowBtn::Delete);
-        draw_icon_btn_bg(ctx, pin_rc, pin_hov, false, p);
+        let pin_hov = is_hov && hovered_row_btn == Some(RowBtn::Pin);
+        let del_hov = is_hov && hovered_row_btn == Some(RowBtn::Delete);
+        let pin_prs = pressed_row_btn == Some(RowBtn::Pin) && pin_hov;
+        let del_prs = pressed_row_btn == Some(RowBtn::Delete) && del_hov;
+        draw_icon_btn_bg(ctx, pin_rc, pin_hov, pin_prs, false, p);
         draw_icon_pin(
             ctx,
             &gpu.round_stroke,
             pin_rc.cx(),
-            pin_rc.cy(),
+            pin_rc.cy() + if pin_prs { 0.5 } else { 0.0 },
             item.is_pinned,
             if item.is_pinned || pin_hov {
                 p.accent_text
@@ -1453,15 +1479,15 @@ fn draw_clip_row(
                 p.text_secondary
             },
         );
-        draw_icon_btn_bg(ctx, del_rc, del_hov, true, p);
+        draw_icon_btn_bg(ctx, del_rc, del_hov, del_prs, true, p);
         draw_icon_close(
             ctx,
             &gpu.round_stroke,
             del_rc.cx(),
-            del_rc.cy(),
+            del_rc.cy() + if del_prs { 0.5 } else { 0.0 },
             3.6,
             if del_hov {
-                p.text_on_brand
+                p.text_on_danger
             } else {
                 p.text_secondary
             },
@@ -1470,7 +1496,7 @@ fn draw_clip_row(
         let badge_cx = w - H_PAD - 8.0;
         let badge_cy = y + rh * 0.5;
         let muted_pin = D2D1_COLOR_F {
-            a: 0.55,
+            a: 0.58,
             ..p.accent_text
         };
         draw_icon_pin(ctx, &gpu.round_stroke, badge_cx, badge_cy, true, muted_pin);
@@ -1569,8 +1595,20 @@ fn render_clipboard() {
                 p.text_primary,
             );
 
-            // 顶栏居中 9 字搜索框（占位符与 RichEdit 统一 8 DIP 左边距且 IME 组词时自动隐藏）
-            draw_input_frame(ctx, search_rc, st.search_focused && st.search.is_focused(), false, p);
+            // 顶栏居中 9 字搜索框（左侧细线放大镜图标，占位符与 RichEdit 统一左边距且 IME 组词时自动隐藏）
+            let is_search_focused = st.search_focused && st.search.is_focused();
+            draw_input_frame(ctx, search_rc, is_search_focused, false, p);
+            draw_icon_search(
+                ctx,
+                &gpu.round_stroke,
+                search_rc.x + 11.5,
+                search_rc.cy(),
+                if is_search_focused {
+                    p.accent_text
+                } else {
+                    p.text_secondary
+                },
+            );
             if st.search_keyword.is_empty() && !st.search.is_ime_composing() {
                 let fmt_search = gpu.fmt_search();
                 draw_text(
@@ -1578,9 +1616,9 @@ fn render_clipboard() {
                     "搜索...",
                     &fmt_search,
                     RectF::new(
-                        search_rc.x + SEARCH_PAD_X,
+                        search_rc.x + SEARCH_PAD_LEFT,
                         search_rc.y,
-                        (search_rc.w - SEARCH_PAD_X * 2.0).max(12.0),
+                        (search_rc.w - SEARCH_PAD_LEFT - SEARCH_PAD_RIGHT).max(12.0),
                         search_rc.h,
                     ),
                     p.text_placeholder,
@@ -1589,15 +1627,17 @@ fn render_clipboard() {
             let caret_col = if p.is_dark { p.accent_text } else { p.brand };
             st.search.draw_d2d(ctx, caret_col);
 
-            // 顶栏右侧固定 & 关闭按钮（仅鼠标悬停标题栏时显示，离开隐藏）
-            if st.hovered_titlebar {
+            // 顶栏右侧固定 & 关闭按钮（仅鼠标悬停标题栏或按下时显示，离开隐藏）
+            if st.hovered_titlebar || matches!(st.pressed, Some(ClipPressed::Top(_))) {
                 let top_kinds = [TopBtn::PinWindow, TopBtn::Close];
                 for (&kind, &rc) in top_kinds.iter().zip(top_btns.iter()) {
                     let hov = st.hovered_top_btn == Some(kind);
+                    let prs = st.pressed == Some(ClipPressed::Top(kind)) && hov;
                     let is_close = kind == TopBtn::Close;
-                    draw_icon_btn_bg(ctx, rc, hov, is_close, p);
+                    let cy = rc.cy() + if prs { 0.5 } else { 0.0 };
+                    draw_icon_btn_bg(ctx, rc, hov, prs, is_close, p);
                     let col = if is_close && hov {
-                        p.text_on_brand
+                        p.text_on_danger
                     } else if kind == TopBtn::PinWindow && st.is_pinned_window {
                         p.accent_text
                     } else if hov {
@@ -1610,12 +1650,12 @@ fn render_clipboard() {
                             ctx,
                             &gpu.round_stroke,
                             rc.cx(),
-                            rc.cy(),
+                            cy,
                             st.is_pinned_window,
                             col,
                         ),
                         TopBtn::Close => {
-                            draw_icon_close(ctx, &gpu.round_stroke, rc.cx(), rc.cy(), 4.2, col)
+                            draw_icon_close(ctx, &gpu.round_stroke, rc.cx(), cy, 4.2, col)
                         }
                     }
                 }
@@ -1625,18 +1665,19 @@ fn render_clipboard() {
                 unsafe {
                     ctx.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 }
-                let empty_tip = if st.search_keyword.is_empty() {
-                    "暂无剪贴板记录"
+                let (empty_title, empty_hint) = if st.search_keyword.is_empty() {
+                    ("暂无剪贴板记录", "复制的文本与图片将自动收录于此")
                 } else {
-                    "无匹配文本记录"
+                    ("无匹配文本记录", "按 Esc 可清空搜索关键词")
                 };
-                let fmt_empty = gpu.fmt_meta_center();
-                draw_text(
+                draw_empty_state(
                     ctx,
-                    empty_tip,
-                    &fmt_empty,
-                    RectF::new(H_PAD, vp.y + vp.h * 0.38, w - H_PAD * 2.0, 24.0),
-                    p.text_tertiary,
+                    gpu,
+                    vp,
+                    EmptyGlyph::Clipboard,
+                    empty_title,
+                    Some(empty_hint),
+                    p,
                 );
                 unsafe {
                     ctx.PopAxisAlignedClip();
@@ -1654,6 +1695,12 @@ fn render_clipboard() {
                         let rh = item_row_height(item, text_row_h);
                         if y < pinned_clip.bottom() {
                             let is_last_pinned = vis_i + 1 == split.pinned_count;
+                            let prs_btn = match st.pressed.as_ref() {
+                                Some(ClipPressed::RowAction(pid, btn)) if pid == &item.id => {
+                                    Some(*btn)
+                                }
+                                _ => None,
+                            };
                             draw_clip_row(
                                 ctx,
                                 gpu,
@@ -1667,6 +1714,7 @@ fn render_clipboard() {
                                 st.selected_visible_idx == vis_i,
                                 st.search_focused,
                                 st.hovered_row_btn,
+                                prs_btn,
                                 !is_last_pinned && vis_i + 1 < visible_indices.len(),
                             );
                         }
@@ -1694,6 +1742,12 @@ fn render_clipboard() {
                         let item = &items[orig_i];
                         let rh = item_row_height(item, text_row_h);
                         if y + rh >= split.unpinned_vp.y && y <= split.unpinned_vp.bottom() {
+                            let prs_btn = match st.pressed.as_ref() {
+                                Some(ClipPressed::RowAction(pid, btn)) if pid == &item.id => {
+                                    Some(*btn)
+                                }
+                                _ => None,
+                            };
                             draw_clip_row(
                                 ctx,
                                 gpu,
@@ -1707,6 +1761,7 @@ fn render_clipboard() {
                                 st.selected_visible_idx == vis_i,
                                 st.search_focused,
                                 st.hovered_row_btn,
+                                prs_btn,
                                 vis_i + 1 < visible_indices.len(),
                             );
                         }
@@ -2113,6 +2168,7 @@ unsafe extern "system" fn clip_wnd_proc(
                 {
                     st.width_dip = nw;
                     st.height_dip = nh;
+                    st.user_resized = true;
                     st.search.set_bounds_and_theme(
                         search_inner_rect_px(nw, scale, m),
                         st.dpi,
@@ -2130,15 +2186,18 @@ unsafe extern "system" fn clip_wnd_proc(
 
                 let mx_px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let my_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if st.search.has_capture() || st.search.update_cursor_at(mx_px, my_px) {
+                if st.pressed.is_none()
+                    && (st.search.has_capture() || st.search.update_cursor_at(mx_px, my_px))
+                {
                     let clamped = st.search.clamp_client_lparam(lparam);
                     let _ = st.search.handle_window_message(msg, wparam, clamped);
                 }
 
                 let mx = mx_px as f32 / scale;
                 let my = my_px as f32 / scale;
-                cursor_resize =
-                    RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0).contains(mx, my);
+                cursor_resize = st.pressed.is_none()
+                    && RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0)
+                        .contains(mx, my);
 
                 let title_h = st.gpu.content_metrics().title_bar_h;
                 let new_titlebar =
@@ -2221,19 +2280,11 @@ unsafe extern "system" fn clip_wnd_proc(
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             enum ClickAct {
                 None,
-                FaultReadonly,
                 FocusSearch,
-                ToggleWinPin,
-                Close,
+                CapturePressed,
                 DragWin,
                 StartResize,
                 Paste(usize),
-                Redraw,
-                RedrawAndDeleteImage(
-                    Arc<DebouncedJsonLinesStorage<ClipboardItem>>,
-                    AppPaths,
-                    Box<ClipboardItem>,
-                ),
             }
             let act = CLIP_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -2254,11 +2305,16 @@ unsafe extern "system" fn clip_wnd_proc(
 
                 let top_btns = top_btn_rects(st.width_dip, m.title_bar_h);
                 if top_btns[0].contains(mx, my) {
-                    st.is_pinned_window = !st.is_pinned_window;
-                    return ClickAct::ToggleWinPin;
+                    st.hovered_titlebar = true;
+                    st.hovered_top_btn = Some(TopBtn::PinWindow);
+                    st.pressed = Some(ClipPressed::Top(TopBtn::PinWindow));
+                    return ClickAct::CapturePressed;
                 }
                 if top_btns[1].contains(mx, my) {
-                    return ClickAct::Close;
+                    st.hovered_titlebar = true;
+                    st.hovered_top_btn = Some(TopBtn::Close);
+                    st.pressed = Some(ClipPressed::Top(TopBtn::Close));
+                    return ClickAct::CapturePressed;
                 }
 
                 if RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0).contains(mx, my) {
@@ -2266,63 +2322,22 @@ unsafe extern "system" fn clip_wnd_proc(
                     return ClickAct::StartResize;
                 }
 
-                // 基于当前点击坐标实时命中列表行与悬浮按钮，不依赖可能过期的悬停缓存
+                // 基于当前点击坐标实时命中列表行与悬浮按钮，按 item.id 绑定防止异步更新错位
                 let (hit_row, hit_btn) = hit_test_clip_row(st, mx, my);
                 if let Some(vis_i) = hit_row {
-                    let filtered = filter_clipboard_items(&st.items, &st.search_keyword);
-                    if let Some(&(orig_i, it)) = filtered.get(vis_i) {
-                        let id = it.id.clone();
-                        let content_opt = it.content.clone();
-                        if hit_btn == Some(RowBtn::Pin) {
-                            let now = now_iso8601_local();
-                            if toggle_pin_item(&mut st.items, &id, &now).is_ok() {
-                                st.storage.queue_save(st.items.clone(), CLIP_DEBOUNCE_MS);
-                                clamp_scroll(st);
-                            }
-                            let (nr, nb) = hit_test_clip_row(st, mx, my);
-                            st.hovered_visible_idx = nr;
-                            st.hovered_row_btn = nb;
-                            return ClickAct::Redraw;
+                    if let Some(btn) = hit_btn {
+                        let item_id = filter_clipboard_items(&st.items, &st.search_keyword)
+                            .get(vis_i)
+                            .map(|(_, it)| it.id.clone());
+                        if let Some(id) = item_id {
+                            st.hovered_visible_idx = Some(vis_i);
+                            st.hovered_row_btn = Some(btn);
+                            st.pressed = Some(ClipPressed::RowAction(id, btn));
+                            return ClickAct::CapturePressed;
                         }
-                        if hit_btn == Some(RowBtn::Delete) {
-                            if st.storage.has_read_fault() {
-                                return ClickAct::FaultReadonly;
-                            }
-                            let removed = st.items.remove(orig_i);
-                            let mut del_img = None;
-                            if removed.is_image() {
-                                st.paste_guard.clear_last_captured_image_if_matches(
-                                    removed.image_hash.as_deref(),
-                                );
-                                st.thumb_cache.remove(&removed.id);
-                                del_img = Some(Box::new(removed));
-                            } else {
-                                st.paste_guard
-                                    .clear_last_captured_if_matches(content_opt.as_deref());
-                            }
-                            st.storage.queue_save(st.items.clone(), CLIP_DEBOUNCE_MS);
-                            clamp_scroll(st);
-                            let vis_len = filter_clipboard_items(&st.items, &st.search_keyword).len();
-                            if vis_len == 0 {
-                                st.selected_visible_idx = 0;
-                            } else if st.selected_visible_idx >= vis_len {
-                                st.selected_visible_idx = vis_len - 1;
-                            }
-                            let (nr, nb) = hit_test_clip_row(st, mx, my);
-                            st.hovered_visible_idx = nr;
-                            st.hovered_row_btn = nb;
-                            if let Some(img) = del_img {
-                                return ClickAct::RedrawAndDeleteImage(
-                                    Arc::clone(&st.storage),
-                                    st.paths.clone(),
-                                    img,
-                                );
-                            }
-                            return ClickAct::Redraw;
-                        }
-                        st.selected_visible_idx = vis_i;
-                        return ClickAct::Paste(vis_i);
                     }
+                    st.selected_visible_idx = vis_i;
+                    return ClickAct::Paste(vis_i);
                 }
 
                 if my <= m.title_bar_h {
@@ -2347,16 +2362,159 @@ unsafe extern "system" fn clip_wnd_proc(
                     });
                     render_clipboard();
                 }
-                ClickAct::ToggleWinPin => {
-                    promote_out_of_no_activate();
+                ClickAct::CapturePressed => {
+                    set_window_capture(hwnd);
                     render_clipboard();
                 }
-                ClickAct::Close => hide_clipboard_window(),
                 ClickAct::StartResize => set_window_capture(hwnd),
                 ClickAct::DragWin => begin_caption_drag_and_clamp(hwnd),
                 ClickAct::Paste(vis_i) => paste_visible_item(vis_i, true),
-                ClickAct::Redraw => render_clipboard(),
-                ClickAct::RedrawAndDeleteImage(storage, paths, img) => {
+                ClickAct::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            enum UpAct {
+                None,
+                Redraw,
+                ToggleWinPin,
+                Close,
+                FaultReadonly,
+                RedrawAndDeleteImage(
+                    Arc<DebouncedJsonLinesStorage<ClipboardItem>>,
+                    AppPaths,
+                    Box<ClipboardItem>,
+                ),
+            }
+            let (release_cap, up_act) = CLIP_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return (false, UpAct::None);
+                };
+                let Some(st) = guard.as_mut() else {
+                    return (false, UpAct::None);
+                };
+                if let Some(pressed) = st.pressed.take() {
+                    let m = st.gpu.content_metrics();
+                    let scale = st.dpi as f32 / 96.0;
+                    let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                    let act = match pressed {
+                        ClipPressed::Top(kind) => {
+                            let top_btns = top_btn_rects(st.width_dip, m.title_bar_h);
+                            let idx = usize::from(kind == TopBtn::Close);
+                            if top_btns[idx].contains(mx, my) {
+                                match kind {
+                                    TopBtn::PinWindow => {
+                                        st.is_pinned_window = !st.is_pinned_window;
+                                        UpAct::ToggleWinPin
+                                    }
+                                    TopBtn::Close => UpAct::Close,
+                                }
+                            } else {
+                                UpAct::Redraw
+                            }
+                        }
+                        ClipPressed::RowAction(pressed_id, btn) => {
+                            let (hr, hb) = hit_test_clip_row(st, mx, my);
+                            let matched = if let (Some(vis_i), Some(hit_b)) = (hr, hb)
+                                && hit_b == btn
+                            {
+                                let filtered = filter_clipboard_items(&st.items, &st.search_keyword);
+                                filtered
+                                    .get(vis_i)
+                                    .filter(|(_, it)| it.id == pressed_id)
+                                    .map(|&(orig_i, it)| (orig_i, it.id.clone(), it.content.clone()))
+                            } else {
+                                None
+                            };
+                            if let Some((orig_i, id, content_opt)) = matched {
+                                match btn {
+                                    RowBtn::Pin => {
+                                        let now = now_iso8601_local();
+                                        if toggle_pin_item(&mut st.items, &id, &now).is_ok() {
+                                            st.storage
+                                                .queue_save(st.items.clone(), CLIP_DEBOUNCE_MS);
+                                            clamp_scroll(st);
+                                        }
+                                        let (nr, nb) = hit_test_clip_row(st, mx, my);
+                                        st.hovered_visible_idx = nr;
+                                        st.hovered_row_btn = nb;
+                                        UpAct::Redraw
+                                    }
+                                    RowBtn::Delete => {
+                                        if st.storage.has_read_fault() {
+                                            UpAct::FaultReadonly
+                                        } else {
+                                            let removed = st.items.remove(orig_i);
+                                            let mut del_img = None;
+                                            if removed.is_image() {
+                                                st.paste_guard
+                                                    .clear_last_captured_image_if_matches(
+                                                        removed.image_hash.as_deref(),
+                                                    );
+                                                st.thumb_cache.remove(&removed.id);
+                                                del_img = Some(Box::new(removed));
+                                            } else {
+                                                st.paste_guard.clear_last_captured_if_matches(
+                                                    content_opt.as_deref(),
+                                                );
+                                            }
+                                            st.storage
+                                                .queue_save(st.items.clone(), CLIP_DEBOUNCE_MS);
+                                            clamp_scroll(st);
+                                            let vis_len = filter_clipboard_items(
+                                                &st.items,
+                                                &st.search_keyword,
+                                            )
+                                            .len();
+                                            if vis_len == 0 {
+                                                st.selected_visible_idx = 0;
+                                            } else if st.selected_visible_idx >= vis_len {
+                                                st.selected_visible_idx = vis_len - 1;
+                                            }
+                                            let (nr, nb) = hit_test_clip_row(st, mx, my);
+                                            st.hovered_visible_idx = nr;
+                                            st.hovered_row_btn = nb;
+                                            if let Some(img) = del_img {
+                                                UpAct::RedrawAndDeleteImage(
+                                                    Arc::clone(&st.storage),
+                                                    st.paths.clone(),
+                                                    img,
+                                                )
+                                            } else {
+                                                UpAct::Redraw
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                st.hovered_visible_idx = hr;
+                                st.hovered_row_btn = hb;
+                                UpAct::Redraw
+                            }
+                        }
+                    };
+                    return (true, act);
+                }
+
+                let r = st.resize.finish();
+                if st.search.has_capture() {
+                    let clamped = st.search.clamp_client_lparam(lparam);
+                    let _ = st.search.handle_window_message(msg, wparam, clamped);
+                }
+                (r, UpAct::None)
+            });
+            if release_cap {
+                release_window_capture();
+            }
+            match up_act {
+                UpAct::ToggleWinPin => {
+                    promote_out_of_no_activate();
+                    render_clipboard();
+                }
+                UpAct::Close => hide_clipboard_window(),
+                UpAct::Redraw => render_clipboard(),
+                UpAct::RedrawAndDeleteImage(storage, paths, img) => {
                     schedule_image_files_delete_after_flush(
                         storage,
                         paths,
@@ -2365,28 +2523,11 @@ unsafe extern "system" fn clip_wnd_proc(
                     );
                     render_clipboard();
                 }
-                ClickAct::FaultReadonly => notify_storage_fault("clipboard.jsonl"),
-                ClickAct::None => {}
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let was_resizing = CLIP_STATE.with(|cell| {
-                let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return false;
-                };
-                let Some(st) = guard.as_mut() else {
-                    return false;
-                };
-                let r = st.resize.finish();
-                if st.search.has_capture() {
-                    let clamped = st.search.clamp_client_lparam(lparam);
-                    let _ = st.search.handle_window_message(msg, wparam, clamped);
+                UpAct::FaultReadonly => {
+                    render_clipboard();
+                    notify_storage_fault("clipboard.jsonl");
                 }
-                r
-            });
-            if was_resizing {
-                release_window_capture();
+                UpAct::None => {}
             }
             LRESULT(0)
         }
@@ -2403,7 +2544,7 @@ unsafe extern "system" fn clip_wnd_proc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            CLIP_STATE.with(|cell| {
+            let need_draw = CLIP_STATE.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut()
                     && let Some(st) = guard.as_mut()
                 {
@@ -2411,8 +2552,13 @@ unsafe extern "system" fn clip_wnd_proc(
                     if st.search.has_capture() {
                         let _ = st.search.handle_window_message(msg, wparam, lparam);
                     }
+                    return st.pressed.take().is_some();
                 }
+                false
             });
+            if need_draw {
+                render_clipboard();
+            }
             LRESULT(0)
         }
         WM_DPICHANGED => {

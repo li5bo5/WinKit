@@ -114,12 +114,12 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             meta_wrap_baseline: 10.8,
             meta_center_font: 9.5,
             bullet_radius: 2.5,
-            todo_text_offset_x: 12.0,
+            todo_text_offset_x: 17.0,
             todo_row_pad_y: 14.0,
             phrase_row_h: 30.0,
             clip_text_row_h: 44.0,
-            clip_min_w: 260.0,
-            search_w: 116.0,
+            clip_min_w: 274.0,
+            search_w: 128.0,
             search_h: 24.0,
             edit_win_w: 252.0,
             phrase_win_w: 300.0,
@@ -158,12 +158,12 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             meta_wrap_baseline: 12.4,
             meta_center_font: 11.0,
             bullet_radius: 3.1,
-            todo_text_offset_x: 15.0,
+            todo_text_offset_x: 20.0,
             todo_row_pad_y: 18.0,
             phrase_row_h: 36.0,
             clip_text_row_h: 52.0,
-            clip_min_w: 284.0,
-            search_w: 138.0,
+            clip_min_w: 306.0,
+            search_w: 150.0,
             search_h: 28.0,
             edit_win_w: 280.0,
             phrase_win_w: 324.0,
@@ -202,12 +202,12 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             meta_wrap_baseline: 13.6,
             meta_center_font: 12.0,
             bullet_radius: 3.4,
-            todo_text_offset_x: 16.0,
+            todo_text_offset_x: 22.0,
             todo_row_pad_y: 20.0,
             phrase_row_h: 40.0,
             clip_text_row_h: 58.0,
-            clip_min_w: 308.0,
-            search_w: 152.0,
+            clip_min_w: 330.0,
+            search_w: 164.0,
             search_h: 30.0,
             edit_win_w: 304.0,
             phrase_win_w: 348.0,
@@ -246,12 +246,12 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
             meta_wrap_baseline: 11.2,
             meta_center_font: 10.0,
             bullet_radius: 2.8,
-            todo_text_offset_x: 13.0,
+            todo_text_offset_x: 18.0,
             todo_row_pad_y: 16.0,
             phrase_row_h: 32.0,
             clip_text_row_h: 46.0,
-            clip_min_w: 260.0,
-            search_w: 124.0,
+            clip_min_w: 282.0,
+            search_w: 136.0,
             search_h: 26.0,
             edit_win_w: 260.0,
             phrase_win_w: 300.0,
@@ -281,6 +281,7 @@ struct TypographyPool {
     todo_single: IDWriteTextFormat,
     clip_wrap: IDWriteTextFormat,
     body_sm: IDWriteTextFormat,
+    body_sm_center: IDWriteTextFormat,
     body_sm_bold: IDWriteTextFormat,
     body_sm_right: IDWriteTextFormat,
     btn: IDWriteTextFormat,
@@ -387,6 +388,18 @@ unsafe fn build_typography_pool(dwrite: &IDWriteFactory, size: i32) -> Result<Ty
         body_sm.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         body_sm.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
 
+        let body_sm_center = make_fmt(
+            dwrite,
+            yahei,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            m.body_sm_font,
+            false,
+            true,
+            None,
+        )?;
+        body_sm_center.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        body_sm_center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+
         let body_sm_bold = make_fmt(
             dwrite,
             yahei,
@@ -489,6 +502,7 @@ unsafe fn build_typography_pool(dwrite: &IDWriteFactory, size: i32) -> Result<Ty
             todo_single,
             clip_wrap,
             body_sm,
+            body_sm_center,
             body_sm_bold,
             body_sm_right,
             btn,
@@ -588,6 +602,10 @@ impl SharedGpu {
 
     pub fn fmt_body_sm(&self) -> IDWriteTextFormat {
         self.fonts.borrow().body_sm.clone()
+    }
+
+    pub fn fmt_body_sm_center(&self) -> IDWriteTextFormat {
+        self.fonts.borrow().body_sm_center.clone()
     }
 
     pub fn fmt_body_sm_bold(&self) -> IDWriteTextFormat {
