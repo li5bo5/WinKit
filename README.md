@@ -204,10 +204,6 @@ cargo build --release
 
 ---
 
-## 🌐 社区认可与致谢
-
-本项目已在 **[LINUX DO](https://linux.do)** 极客社区进行开源分享与技术交流，感谢社区朋友们的宝贵建议与支持！
-
 ## Star History
 
 <a href="https://www.star-history.com/?repos=li5bo5%2FWinKit&type=date&legend=top-left">
