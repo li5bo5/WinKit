@@ -36,11 +36,6 @@ struct DcompTree {
     clip: IDCompositionRectangleClip,
 }
 
-/// 单个窗口独立的 DirectComposition 合成表面与按需分配的预乘 Alpha 交换链。
-///
-/// 隐藏窗口时立即调用 [`WindowSurface::release_buffers`] 释放交换链与目标位图，
-/// 使后台常驻内存稳定保持 `< 10 MB`；当遭遇驱动重置/休眠唤醒触发设备丢失时，
-/// 无论是在 `ensure_sized` 唤醒建链期还是 `render` 绘制提交期，均自动原地热重建并单帧无闪烁重绘上屏。
 pub struct WindowSurface {
     hwnd: HWND,
     dcomp: Option<DcompTree>,
@@ -68,7 +63,7 @@ impl WindowSurface {
         Ok(surf)
     }
 
-    /// 检测到全局设备已切换代际时，先彻底释放旧 `IDCompositionTarget` 解除 HWND 绑定，再重建视觉树。
+    // 必须先置 None 释放旧 IDCompositionTarget 解除 HWND 独占绑定，否则新建 Target 会失败
     fn rebuild_dcomp_tree(&mut self, gpu: &SharedGpu) -> Result<()> {
         self.buffers = None;
         self.dcomp = None;
@@ -91,13 +86,11 @@ impl WindowSurface {
         Ok(())
     }
 
-    /// 当前是否持有存活的 DXGI 交换链与目标位图。
+    #[cfg(test)]
     pub fn has_buffers(&self) -> bool {
         self.buffers.is_some()
     }
 
-    /// 确保交换链匹配当前物理像素尺寸与 DPI，并更新 DComp 圆角裁剪；
-    /// 若在隐藏态唤醒期间遭遇显卡设备丢失（TDR/休眠），自动热重建全进程 GPU 设备并重试建链。
     pub fn ensure_sized(
         &mut self,
         gpu: &SharedGpu,
@@ -214,7 +207,6 @@ impl WindowSurface {
                 });
             }
 
-            // 更新硬件圆角裁剪（Win10 无原生圆角时也能完美防溢角）
             let radius = corner_radius_dip * (dpi_f / 96.0);
             tree.clip.SetLeft2(0.0)?;
             tree.clip.SetTop2(0.0)?;
@@ -268,8 +260,6 @@ impl WindowSurface {
         })
     }
 
-    /// 绑定当前窗口位图并执行一帧绘制 + Present + DComp Commit；
-    /// 遭遇设备丢失时立即原地热重建 GPU 核与交换链，并在当次调用内直接重绘上屏（单帧无闪烁恢复）。
     pub fn render<F>(&mut self, gpu: &SharedGpu, mut draw_fn: F) -> Result<()>
     where
         F: FnMut(&ID2D1DeviceContext),
@@ -290,7 +280,7 @@ impl WindowSurface {
         let render_res = self.render_once(gpu, &mut draw_fn);
         if let Err(err) = render_res {
             if is_device_lost_hr(err.code()) {
-                // 先释放旧交换链与旧 DCompTarget 解除 HWND 绑定，再热重建全进程 GPU 核与本窗口表面
+                // 重建全局 GPU 核前必须先释放旧交换链与旧 DCompTarget 句柄
                 self.buffers = None;
                 self.dcomp = None;
                 if gpu.recreate_device().is_ok()
@@ -312,7 +302,6 @@ impl WindowSurface {
         Ok(())
     }
 
-    /// 隐藏或销毁窗口时立即释放交换链与目标位图，归零显存与后台工作集开销。
     pub fn release_buffers(&mut self, gpu: &SharedGpu) {
         gpu.with_device(|dev| unsafe {
             dev.d2d_ctx.SetTarget(None);
@@ -370,7 +359,6 @@ mod tests {
             .expect("渲染提交失败");
             assert_eq!(draws, 1);
 
-            // 模拟驱动重置/设备丢失后原地重建设备，surface 应无感自动重建并继续成功渲染
             let prev_epoch = gpu.device_epoch();
             let next_epoch = gpu.recreate_device().expect("设备热重建失败");
             assert!(next_epoch > prev_epoch);

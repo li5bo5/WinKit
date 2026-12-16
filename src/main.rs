@@ -1,5 +1,12 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod domain;
+mod platform;
+mod storage;
+mod ui;
+#[cfg(test)]
+mod compat_v2_data_test;
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -37,74 +44,76 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_BACK, keybd_event,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, TranslateMessage,
-    WM_APP, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, WM_APP, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-use winkit::domain::breadcrumbs::{
+use crate::domain::breadcrumbs::{
     BreadcrumbRing, MAX_CRASH_LOG_BYTES, SESSION_MAP_CAPACITY_BYTES, format_abnormal_exit_report,
     format_panic_report,
 };
-use winkit::domain::model::{AppSettings, ClipboardItem, RecycleBinItem, TodoItem};
-use winkit::platform::clipboard_io::{SelfPasteGuard, set_clipboard_owner_hwnd};
-use winkit::platform::hooks::{
-    GlobalHooksGuard, WM_APP_GLOBAL_MOUSE_DOWN, WM_APP_HOTKEY_CLIPBOARD, WM_APP_HOTKEY_ESC,
-    WM_APP_HOTKEY_TODO, WM_APP_KEY_CAPTURED, WM_APP_NOACTIVATE_LOST, WM_APP_NOACTIVATE_NAV,
-    WM_APP_QUICK_PHRASE, update_hook_config,
+use crate::domain::model::{AppSettings, ClipboardItem, RecycleBinItem, TodoItem};
+use crate::platform::clipboard_io::{SelfPasteGuard, set_clipboard_owner_hwnd};
+use crate::platform::hooks::{
+    GlobalHooksGuard, WM_APP_DESKTOP_FOREGROUND, WM_APP_GLOBAL_MOUSE_DOWN,
+    WM_APP_HOTKEY_CLIPBOARD, WM_APP_HOTKEY_ESC, WM_APP_HOTKEY_TODO, WM_APP_KEY_CAPTURED,
+    WM_APP_NOACTIVATE_LOST, WM_APP_NOACTIVATE_NAV, WM_APP_QUICK_PHRASE, WM_APP_WIN_D_DETECTED,
+    update_hook_config,
 };
-use winkit::platform::theme_sys::{ThemePalette, check_and_sync_auto_start_path};
-use winkit::platform::tray::{SystemTray, TIMER_TRAY_RETRY, TrayMenuAction, WM_TRAYICON};
-use winkit::platform::win_layer::{encode_wide_nul, register_step_recorder};
-use winkit::storage::jsonl::{
+use crate::platform::theme_sys::{ThemePalette, check_and_sync_auto_start_path};
+use crate::platform::tray::{SystemTray, TIMER_TRAY_RETRY, TrayMenuAction, WM_TRAYICON};
+use crate::platform::win_layer::{encode_wide_nul, register_step_recorder};
+use crate::storage::jsonl::{
     DebouncedJsonLinesStorage, JsonLinesStorage, SettingsStore, append_crash_log_with_rotation,
     recover_and_remove_session_diag,
 };
-use winkit::storage::paths::AppPaths;
-use winkit::ui::gpu::SharedGpu;
-use winkit::ui::windows::about::{close_about_window, show_about_window, update_about_theme};
-use winkit::ui::windows::already_running::show_already_running_modal;
-use winkit::ui::windows::clipboard_main::{
+use crate::storage::paths::AppPaths;
+use crate::ui::gpu::SharedGpu;
+use crate::ui::windows::about::{close_about_window, show_about_window, update_about_theme};
+use crate::ui::windows::already_running::show_already_running_modal;
+use crate::ui::windows::clipboard_main::{
     apply_clipboard_settings, clear_unpinned_clipboard_items, clipboard_window_hwnd,
     flush_clipboard_storage, handle_clipboard_escape, handle_clipboard_global_mouse_down,
     handle_clipboard_no_activate_lost, handle_clipboard_no_activate_nav, hide_clipboard_window,
     init_clipboard_window, toggle_clipboard_window, update_clipboard_theme,
 };
-use winkit::ui::windows::quick_phrase::{
+use crate::ui::windows::quick_phrase::{
     handle_quick_phrase_global_mouse_down, hide_quick_phrase_window, init_quick_phrase_window,
     quick_phrase_window_hwnd, show_quick_phrase_near_caret, update_quick_phrase_theme,
 };
-use winkit::ui::windows::settings::{
+use crate::ui::windows::settings::{
     SettingsCallbacks, close_settings_window, handle_settings_hotkey_captured,
     show_settings_window, sync_settings_todo_layer_if_open, update_settings_theme,
 };
-use winkit::ui::windows::todo_edit::{close_todo_edit_dialog, set_auxiliary_popup_hwnds};
-use winkit::ui::windows::todo_history::{close_todo_history_window, refresh_todo_history_if_open};
-use winkit::ui::windows::todo_main::{
+use crate::ui::windows::todo_edit::{close_todo_edit_dialog, set_auxiliary_popup_hwnds};
+use crate::ui::windows::todo_history::close_todo_history_window;
+use crate::ui::windows::todo_main::{
     TodoHostCallbacks, apply_todo_settings, flush_todo_storage, init_todo_main_window,
-    open_todo_history, reset_todo_to_default_bounds, todo_main_hwnd, toggle_todo_visibility,
-    update_todo_theme,
+    notify_desktop_foreground_or_win_d, notify_taskbar_recreated, open_todo_history,
+    reset_todo_to_default_bounds, todo_main_hwnd, toggle_todo_visibility, update_todo_theme,
 };
-use winkit::ui::windows::tray_menu::{
+use crate::ui::windows::tray_menu::{
     close_tray_menu, handle_tray_menu_global_mouse_down, is_tray_menu_open, show_tray_menu,
     update_tray_menu_theme,
 };
-use winkit::ui::windows::window_shell::{
+use crate::ui::windows::window_shell::{
     WM_APP_STORAGE_FAULT, notify_storage_fault, register_fault_alert_hwnd, show_native_warning_box,
     take_pending_storage_faults,
 };
 
-/// 系统级单实例互斥体名称（与 C# v2.11.4 严格保持一致，防止新旧版本双开）。
+// 互斥体名称必须与旧版本保持一致，防止新旧版本双开
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("WinKit_SingleInstance_Mutex_li5bo5");
 const DISPATCHER_CLASS: PCWSTR = w!("WinKit_AppDispatcher_v3");
 const WM_APP_SHOW_QUICK_PHRASE: u32 = WM_APP + 110;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
+const TIMER_HOOK_RETRY: usize = 9102;
+const HOOK_RETRY_DELAYS_MS: [u32; 5] = [1000, 2000, 4000, 8000, 16000];
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
-/// 全局诊断状态，供运行期轨迹记录、panic hook 与正常退出共享。
 static DIAGNOSTICS: OnceLock<Mutex<Option<DiagnosticRuntime>>> = OnceLock::new();
 
 struct AppRuntime {
@@ -116,7 +125,8 @@ struct AppRuntime {
     palette: ThemePalette,
     tray: SystemTray,
     alerted_fault_files: HashSet<&'static str>,
-    _hooks: GlobalHooksGuard,
+    hooks: GlobalHooksGuard,
+    hook_retry_step: u8,
 }
 
 thread_local! {
@@ -124,15 +134,12 @@ thread_local! {
 }
 
 fn main() -> ExitCode {
-    // 1. 启用 Per-Monitor V2 DPI 感知
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    // 2. 初始化 STA COM 环境
     let _com_guard = ComApartmentGuard::init_sta();
 
-    // 3. 系统级单实例互斥锁检测
     let _single_instance = match SingleInstanceGuard::acquire() {
         SingleInstanceOutcome::Acquired(guard) => guard,
         SingleInstanceOutcome::AlreadyRunning => {
@@ -148,7 +155,6 @@ fn main() -> ExitCode {
         }
     };
 
-    // 4. 初始化便携目录、异常恢复、16KB .session.diag 与全局 panic hook
     let paths = AppPaths::from_current_exe().unwrap_or_else(|_| AppPaths::from_base_dir("."));
     let data_dir_err = init_diagnostics(paths.clone());
     register_step_recorder(record_step);
@@ -163,15 +169,13 @@ fn main() -> ExitCode {
         );
     }
 
-    // 5. 加载配置与主题色板
     let settings_store = Rc::new(SettingsStore::new(
         paths.settings(),
         paths.legacy_settings_json(),
     ));
-    let (settings, _) = settings_store.load();
+    let settings = settings_store.load();
     let palette = ThemePalette::resolve(&settings.theme_mode, settings.window_opacity);
 
-    // 6. 创建全进程共享 GPU 引擎与隐形主消息调度窗口
     let Ok(gpu) = SharedGpu::new().map(Rc::new) else {
         shutdown_diagnostics("GpuInitFailed");
         show_native_warning_box(
@@ -187,7 +191,6 @@ fn main() -> ExitCode {
     set_clipboard_owner_hwnd(dispatcher_hwnd);
     register_fault_alert_hwnd(dispatcher_hwnd);
 
-    // 7. 初始化数据持久化与剪贴板自回填守卫
     let todo_store = Rc::new(DebouncedJsonLinesStorage::<TodoItem>::new(
         paths.todos(),
         true,
@@ -202,20 +205,8 @@ fn main() -> ExitCode {
     ));
     let paste_guard = Arc::new(SelfPasteGuard::new());
 
-    // 8. 实例化 3 大核心常驻/按需窗口
     let todo_callbacks = TodoHostCallbacks {
-        on_save_settings_silent: Rc::new(|new_s| {
-            save_settings_silent(new_s);
-        }),
-        on_taskbar_recreated: Rc::new(|| {
-            APP_RUNTIME.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(rt) = guard.as_mut()
-                {
-                    rt.tray.ensure_visible();
-                }
-            });
-        }),
+        on_save_settings_silent: Rc::new(save_settings_silent),
     };
     let _todo_hwnd = init_todo_main_window(
         Rc::clone(&gpu),
@@ -241,11 +232,9 @@ fn main() -> ExitCode {
     );
     set_auxiliary_popup_hwnds(clip_hwnd, phrase_hwnd);
 
-    // 9. 系统托盘（含主窗定时器 4×1200ms 重试）与全局低级键盘/鼠标钩子
     let mut tray = SystemTray::new(dispatcher_hwnd);
     tray.start_startup_retries();
 
-    // 读熔断可见提示（异步投递至消息泵，确保零借用弹原生警告框 + 托盘气泡）
     if settings_store.has_read_fault() {
         notify_storage_fault("settings.jsonl");
     }
@@ -269,12 +258,23 @@ fn main() -> ExitCode {
     let hooks = GlobalHooksGuard::install(dispatcher_hwnd);
     let (kb_ok, mouse_ok) = hooks.install_status();
     record_step("Hooks", &format!("钩子安装状态 kb={kb_ok}, mouse={mouse_ok}"));
-    if !kb_ok || !mouse_ok {
+    let hook_retry_step = if !kb_ok || !mouse_ok {
         tray.show_warning_balloon(
             "WinKit 热键/钩子提醒",
-            "全局钩子安装未完全成功（可能被安全软件拦截），全局快捷键或点击外部自动收起功能将受限。",
+            "全局钩子安装未完全成功（可能被安全软件拦截），后台将按退避策略自动重试。",
         );
-    }
+        unsafe {
+            let _ = SetTimer(
+                Some(dispatcher_hwnd),
+                TIMER_HOOK_RETRY,
+                HOOK_RETRY_DELAYS_MS[0],
+                None,
+            );
+        }
+        0
+    } else {
+        HOOK_RETRY_DELAYS_MS.len() as u8
+    };
 
     APP_RUNTIME.with(|cell| {
         *cell.borrow_mut() = Some(AppRuntime {
@@ -286,7 +286,8 @@ fn main() -> ExitCode {
             palette,
             tray,
             alerted_fault_files: HashSet::new(),
-            _hooks: hooks,
+            hooks,
+            hook_retry_step,
         });
     });
 
@@ -299,7 +300,7 @@ fn main() -> ExitCode {
         ),
     );
 
-    // 10. 主消息循环（静止态完全阻塞等待事件，0% CPU；严格判定 > 0 防 -1 异常死循环）
+    // GetMessageW 异常时返回 -1（as_bool() 为 true），必须严格判定 > 0 防止死循环
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -308,7 +309,6 @@ fn main() -> ExitCode {
         }
     }
 
-    // 11. 优雅退出清理（Flush 全部防抖队列、卸载钩子与托盘、删除 .session.diag）
     graceful_cleanup("NormalExit");
     ExitCode::SUCCESS
 }
@@ -341,7 +341,7 @@ fn graceful_cleanup(reason: &str) {
         }
     }
 
-    // 先移出所有权并释放 RefCell 借用，再销毁调度窗与托盘，彻底杜绝 DestroyWindow 同步重入借用冲突
+    // 先移出所有权并释放 RefCell 借用，避免 DestroyWindow 同步重入引发借用冲突
     let runtime = APP_RUNTIME.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.take()));
     if let Some(mut rt) = runtime {
         rt.tray.remove();
@@ -373,7 +373,6 @@ fn save_settings_silent(new_s: AppSettings) {
     }
 }
 
-/// 仅刷新全部窗口主题色板、窗口材质与全局内容字号（绝不触发后台图片清理或重置剪贴板轮询周期）。
 fn broadcast_theme_only(theme_mode: &str, opacity: i32, content_font_size: i32) {
     let palette = ThemePalette::resolve(theme_mode, opacity);
     APP_RUNTIME.with(|cell| {
@@ -390,7 +389,6 @@ fn broadcast_theme_only(theme_mode: &str, opacity: i32, content_font_size: i32) 
     update_about_theme(palette);
     update_settings_theme(palette);
     update_tray_menu_theme(palette);
-    refresh_todo_history_if_open(Some(palette));
 }
 
 fn apply_and_save_full_settings(new_s: AppSettings) {
@@ -399,7 +397,6 @@ fn apply_and_save_full_settings(new_s: AppSettings) {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(rt) = guard.as_mut()
         {
-            // 合并偏好配置时保留实时权威待办几何，杜绝保存覆盖刚刚执行的“重置布局”或拖拽
             let merged = rt.settings.merge_preferences_from(&new_s);
             rt.settings = merged.clone();
             rt.palette = palette;
@@ -409,7 +406,10 @@ fn apply_and_save_full_settings(new_s: AppSettings) {
         }
         None
     });
-    let effective = merged.unwrap_or(new_s);
+    let Some(effective) = merged else {
+        record_step("Settings", "保存设置时主运行时借用忙，已跳过本次应用以防内存与磁盘分裂");
+        return;
+    };
 
     update_hook_config(
         &effective.hotkey_todo_top_toggle,
@@ -418,6 +418,35 @@ fn apply_and_save_full_settings(new_s: AppSettings) {
         effective.quick_phrase_enabled,
         &effective.quick_phrase_trigger_key,
     );
+    // 保存设置时无条件重装全局钩子，确保系统静默摘钩后可自愈
+    let hook_status = APP_RUNTIME.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(rt) = guard.as_mut()
+        {
+            let status = rt.hooks.reinstall(rt.dispatcher_hwnd);
+            if status.0 && status.1 {
+                rt.hook_retry_step = HOOK_RETRY_DELAYS_MS.len() as u8;
+                unsafe {
+                    let _ = KillTimer(Some(rt.dispatcher_hwnd), TIMER_HOOK_RETRY);
+                }
+            } else {
+                rt.hook_retry_step = 0;
+                unsafe {
+                    let _ = SetTimer(
+                        Some(rt.dispatcher_hwnd),
+                        TIMER_HOOK_RETRY,
+                        HOOK_RETRY_DELAYS_MS[0],
+                        None,
+                    );
+                }
+            }
+            return Some(status);
+        }
+        None
+    });
+    if let Some((kb_ok, mouse_ok)) = hook_status {
+        record_step("Hooks", &format!("设置保存重装钩子 kb={kb_ok}, mouse={mouse_ok}"));
+    }
     apply_todo_settings(effective.clone(), palette);
     apply_clipboard_settings(effective, palette);
     update_quick_phrase_theme(palette);
@@ -513,7 +542,6 @@ fn is_theme_setting_change(lparam: LPARAM) -> bool {
             ascii_buf[len] = ch as u8;
             len += 1;
         }
-        // 若超过 32 个字符仍未遇到终止符，必不属于目标短键名
         if len == ascii_buf.len() && ptr.add(len).read_unaligned() != 0 {
             return false;
         }
@@ -552,10 +580,12 @@ unsafe extern "system" fn dispatcher_wnd_proc(
         APP_RUNTIME.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut()
                 && let Some(rt) = guard.as_mut()
+                && !rt.tray.ensure_visible()
             {
-                rt.tray.ensure_visible();
+                rt.tray.start_startup_retries();
             }
         });
+        notify_taskbar_recreated();
         return LRESULT(0);
     }
 
@@ -569,7 +599,6 @@ unsafe extern "system" fn dispatcher_wnd_proc(
             LRESULT(0)
         }
         WM_APP_HOTKEY_ESC => {
-            // 优先收起托盘菜单，其次短语窗，最后双段响应剪贴板
             if is_tray_menu_open() {
                 close_tray_menu();
                 return LRESULT(0);
@@ -587,7 +616,7 @@ unsafe extern "system" fn dispatcher_wnd_proc(
             LRESULT(0)
         }
         WM_APP_QUICK_PHRASE => {
-            // 在主消息循环外置派生退格线程，避免在 WH_KEYBOARD_LL 回调中创建线程导致低级钩子超时摘除
+            // 在主消息循环派生退格线程，禁止在 WH_KEYBOARD_LL 回调内建线程导致钩子超时摘除
             let dispatch_raw = hwnd.0 as isize;
             let target_wparam = wparam.0;
             thread::spawn(move || {
@@ -633,6 +662,14 @@ unsafe extern "system" fn dispatcher_wnd_proc(
             handle_quick_phrase_global_mouse_down(x, y);
             LRESULT(0)
         }
+        WM_APP_DESKTOP_FOREGROUND => {
+            notify_desktop_foreground_or_win_d(false);
+            LRESULT(0)
+        }
+        WM_APP_WIN_D_DETECTED => {
+            notify_desktop_foreground_or_win_d(true);
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_TRAY_RETRY {
                 APP_RUNTIME.with(|cell| {
@@ -642,26 +679,65 @@ unsafe extern "system" fn dispatcher_wnd_proc(
                         rt.tray.handle_retry_timer();
                     }
                 });
+            } else if wparam.0 == TIMER_HOOK_RETRY {
+                let status = APP_RUNTIME.with(|cell| {
+                    let Ok(mut guard) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    let rt = guard.as_mut()?;
+                    unsafe {
+                        let _ = KillTimer(Some(rt.dispatcher_hwnd), TIMER_HOOK_RETRY);
+                    }
+                    let (kb_ok, mouse_ok) = rt.hooks.retry_missing(rt.dispatcher_hwnd);
+                    if kb_ok && mouse_ok {
+                        rt.hook_retry_step = HOOK_RETRY_DELAYS_MS.len() as u8;
+                    } else {
+                        rt.hook_retry_step = rt.hook_retry_step.saturating_add(1);
+                        if let Some(&delay) = HOOK_RETRY_DELAYS_MS.get(rt.hook_retry_step as usize) {
+                            unsafe {
+                                let _ = SetTimer(
+                                    Some(rt.dispatcher_hwnd),
+                                    TIMER_HOOK_RETRY,
+                                    delay,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    Some((kb_ok, mouse_ok, rt.hook_retry_step))
+                });
+                if let Some((kb_ok, mouse_ok, step)) = status {
+                    record_step(
+                        "Hooks",
+                        &format!("退避重试钩子 step={step}, kb={kb_ok}, mouse={mouse_ok}"),
+                    );
+                }
             }
             LRESULT(0)
         }
         WM_APP_STORAGE_FAULT => {
-            let pending = take_pending_storage_faults();
-            let new_faults: Vec<&'static str> = APP_RUNTIME.with(|cell| {
+            // 借用成功后再排空队列，借用忙时重投消息避免丢失告警
+            let outcome: Option<Vec<&'static str>> = APP_RUNTIME.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return Vec::new();
+                    return None;
                 };
-                let Some(rt) = guard.as_mut() else {
-                    return Vec::new();
-                };
-                pending
+                let rt = guard.as_mut()?;
+                let pending = take_pending_storage_faults();
+                let new_faults = pending
                     .into_iter()
                     .filter(|f| rt.alerted_fault_files.insert(*f))
-                    .collect()
+                    .collect();
+                Some(new_faults)
             });
+            let Some(new_faults) = outcome else {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_STORAGE_FAULT, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            };
             if !new_faults.is_empty() {
                 let detail = format!(
-                    "检测到数据文件读取异常（{}），已自动进入只读保护模式以防覆盖原数据，请检查 Data 目录及 .bak 备份。",
+                    "检测到数据文件读取异常（{}），已进入只读保护模式，本次修改不会保存；请修复或删除该文件后重启 WinKit 恢复正常写入。",
                     new_faults.join("、")
                 );
                 record_step("StorageFault", &detail);
@@ -672,7 +748,6 @@ unsafe extern "system" fn dispatcher_wnd_proc(
                         rt.tray.show_warning_balloon("WinKit 数据保护提醒", &detail);
                     }
                 });
-                // 严禁持有任何 RefCell 借用时弹窗，保证零重入
                 show_native_warning_box("WinKit 数据保护提醒", &detail);
             }
             LRESULT(0)
@@ -799,6 +874,7 @@ struct MappedSessionView {
     file: HANDLE,
     mapping: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
+    last_len: usize,
 }
 
 unsafe impl Send for MappedSessionView {}
@@ -850,18 +926,22 @@ impl MappedSessionView {
                 file,
                 mapping,
                 view,
+                last_len: 0,
             })
         }
     }
 
-    fn write_buffer(&mut self, buf: &[u8; SESSION_MAP_CAPACITY_BYTES]) {
+    fn write_payload(&mut self, payload: &[u8]) {
+        let len = payload.len().min(SESSION_MAP_CAPACITY_BYTES - 1);
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                buf.as_ptr(),
-                self.view.Value.cast::<u8>(),
-                SESSION_MAP_CAPACITY_BYTES,
-            );
+            let dst = self.view.Value.cast::<u8>();
+            if len > 0 {
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), dst, len);
+            }
+            let clear_end = (self.last_len.max(len) + 1).min(SESSION_MAP_CAPACITY_BYTES);
+            std::ptr::write_bytes(dst.add(len), 0, clear_end - len);
         }
+        self.last_len = len;
     }
 }
 
@@ -886,8 +966,8 @@ impl DiagnosticRuntime {
     fn flush_to_map(&mut self) {
         if let Some(mapped) = self.mapped.as_mut() {
             let now = format_local_datetime();
-            let buf = self.ring.serialize_session_buffer(&now);
-            mapped.write_buffer(&buf);
+            let payload = self.ring.format_session_payload(&now);
+            mapped.write_payload(payload.as_bytes());
         }
     }
 }
@@ -979,7 +1059,7 @@ fn install_panic_hook() {
         let Some(cell) = DIAGNOSTICS.get() else {
             return;
         };
-        // 使用 try_lock 避免同线程持锁期间发生 panic 导致递归自死锁
+        // panic hook 内必须用 try_lock，避免同线程持锁期间 panic 导致递归自死锁
         if let Ok(guard) = cell.try_lock()
             && let Some(rt) = guard.as_ref()
         {
@@ -1036,7 +1116,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 模拟待办窗静音写回几何与置顶/穿透状态
         let stale_incoming = AppSettings {
             todo_window_left: Some(120.0),
             todo_window_top: Some(80.0),
@@ -1061,7 +1140,6 @@ mod tests {
         assert_eq!(merged.theme_mode, "Dark");
         assert_eq!(merged.window_opacity, 70);
 
-        // 模拟用户先点击“重置布局”（实时几何变为默认 None）再点击偏好设置“保存”（旧草稿仍携旧坐标）
         let mut live_after_reset = merged.clone();
         live_after_reset.todo_window_left = None;
         live_after_reset.todo_window_top = None;

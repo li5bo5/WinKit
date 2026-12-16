@@ -31,7 +31,6 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory2};
 use windows::core::{Error, Interface, PCWSTR, Result, w};
 
-/// 易失的设备相关 COM 核；在 GPU 驱动重启/休眠唤醒触发设备丢失时可原地重建并递增 `epoch`。
 pub(crate) struct GpuDeviceCore {
     pub dxgi_dev: IDXGIDevice,
     pub dxgi_factory: IDXGIFactory2,
@@ -41,7 +40,6 @@ pub(crate) struct GpuDeviceCore {
     pub epoch: u64,
 }
 
-/// 4 档全局字号全套联动排版与容器度量表（DIP），覆盖全软件全部 9 个可视窗口与控件。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContentTypography {
     pub preset_size: i32,
@@ -88,7 +86,6 @@ pub struct ContentTypography {
     pub already_h: f32,
 }
 
-/// 根据全局字号预设（自动吸附至 `12` / `13` / `15` / `16`）返回全软件完整视觉联动度量表。
 pub fn content_typography_for(size: i32) -> ContentTypography {
     match normalize_content_font_size(size) {
         FONT_SIZE_SMALL => ContentTypography {
@@ -270,7 +267,6 @@ pub fn content_typography_for(size: i32) -> ContentTypography {
     }
 }
 
-/// 全软件统一的动态 DirectWrite 字号池（所有 9 个窗口全部从此池获取字体，零静态孤立字号）。
 struct TypographyPool {
     metrics: ContentTypography,
     title: IDWriteTextFormat,
@@ -515,10 +511,6 @@ unsafe fn build_typography_pool(dwrite: &IDWriteFactory, size: i32) -> Result<Ty
     }
 }
 
-/// 全进程共享的原生图形设备与全局动态 DirectWrite 字号池。
-///
-/// 硬件 D3D11 优先，失败时自动降级 WARP 软件后端；所有 9 个窗口复用此单一设备以将常驻内存压至最低，
-/// 并支持在 `DXGI_ERROR_DEVICE_REMOVED` / `D2DERR_RECREATE_TARGET` 时无感热重建。
 pub struct SharedGpu {
     force_warp: bool,
     device: RefCell<GpuDeviceCore>,
@@ -529,47 +521,36 @@ pub struct SharedGpu {
 }
 
 impl SharedGpu {
-    /// 创建共享 GPU 实例（硬件优先，自动降级 WARP）。
     pub fn new() -> Result<Self> {
         Self::create_with_warp_only(false)
     }
 
-    /// 显式使用 WARP 创建（用于离屏自动化测试验证回退路径）。
+    #[cfg(test)]
     pub fn new_warp() -> Result<Self> {
         Self::create_with_warp_only(true)
     }
 
-    /// 返回当前图形设备代际号（每次设备丢失重建后会单调递增）。
     pub fn device_epoch(&self) -> u64 {
         self.device.borrow().epoch
     }
 
-    /// 获取当前活跃的 `ID2D1DeviceContext` 克隆句柄。
     pub fn d2d_ctx(&self) -> ID2D1DeviceContext {
         self.device.borrow().d2d_ctx.clone()
     }
 
-    /// 当前全局字体大小基准档位（`12` / `13` / `15` / `16`）。
-    pub fn content_font_size(&self) -> i32 {
-        self.fonts.borrow().metrics.preset_size
-    }
-
-    /// 获取当前全局字号档位对应的完整视觉联动度量表。
     pub fn content_metrics(&self) -> ContentTypography {
         self.fonts.borrow().metrics
     }
 
-    /// 更新全局字体大小（自动吸附至 `12`/`13`/`15`/`16` 4 档），实际变化且重建成功时返回 `true`。
-    pub fn set_content_font_size(&self, size: i32) -> bool {
+    pub fn set_content_font_size(&self, size: i32) {
         let target = normalize_content_font_size(size);
         if self.fonts.borrow().metrics.preset_size == target {
-            return false;
+            return;
         }
         let Ok(next) = (unsafe { build_typography_pool(&self.dwrite, target) }) else {
-            return false;
+            return;
         };
         *self.fonts.borrow_mut() = next;
-        true
     }
 
     pub fn fmt_title(&self) -> IDWriteTextFormat {
@@ -644,13 +625,11 @@ impl SharedGpu {
         self.fonts.borrow().metrics.todo_line_h
     }
 
-    /// 在借用周期内访问底层 DXGI/D2D/DComp 设备核。
     pub(crate) fn with_device<R>(&self, f: impl FnOnce(&GpuDeviceCore) -> R) -> R {
         let guard = self.device.borrow();
         f(&guard)
     }
 
-    /// 遭遇设备移除/目标失效时原地重建 D3D11/DXGI/D2D/DComp 设备核并返回最新代际号。
     pub fn recreate_device(&self) -> Result<u64> {
         let next_epoch = self.device.borrow().epoch.saturating_add(1);
         let core = create_device_core(&self.d2d_factory, self.force_warp, next_epoch)?;
@@ -687,12 +666,10 @@ impl SharedGpu {
         }
     }
 
-    /// 测量多行文本在限定宽度下的实际排版高度（DIP）。
     pub fn measure_text_height(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32, max_h: f32) -> f32 {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
+        with_utf16(text, |wide| unsafe {
             let Ok(layout): Result<IDWriteTextLayout> =
-                self.dwrite.CreateTextLayout(&wide, fmt, max_w.max(1.0), max_h.max(1.0))
+                self.dwrite.CreateTextLayout(wide, fmt, max_w.max(1.0), max_h.max(1.0))
             else {
                 return self.todo_line_height();
             };
@@ -702,15 +679,13 @@ impl SharedGpu {
             } else {
                 self.todo_line_height()
             }
-        }
+        })
     }
 
-    /// 测量单行文本的实际自然排版宽度（DIP）。
     pub fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
+        with_utf16(text, |wide| unsafe {
             let Ok(layout): Result<IDWriteTextLayout> =
-                self.dwrite.CreateTextLayout(&wide, fmt, 4096.0, 200.0)
+                self.dwrite.CreateTextLayout(wide, fmt, 4096.0, 200.0)
             else {
                 return 0.0;
             };
@@ -720,8 +695,29 @@ impl SharedGpu {
             } else {
                 0.0
             }
-        }
+        })
     }
+}
+
+pub(crate) fn with_utf16<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut stack = [0u16; 256];
+    let mut len = 0usize;
+    let mut iter = text.encode_utf16();
+    while len < stack.len() {
+        let Some(unit) = iter.next() else {
+            return f(&stack[..len]);
+        };
+        stack[len] = unit;
+        len += 1;
+    }
+    let Some(next_unit) = iter.next() else {
+        return f(&stack);
+    };
+    let mut heap = Vec::with_capacity(stack.len() + 32);
+    heap.extend_from_slice(&stack);
+    heap.push(next_unit);
+    heap.extend(iter);
+    f(&heap)
 }
 
 fn create_device_core(
@@ -821,7 +817,7 @@ unsafe fn make_fmt(
 
 #[cfg(test)]
 mod tests {
-    use super::{SharedGpu, content_typography_for};
+    use super::{SharedGpu, content_typography_for, with_utf16};
     use crate::domain::model::{
         FONT_SIZE_EXTRA_LARGE, FONT_SIZE_LARGE, FONT_SIZE_SMALL, FONT_SIZE_STANDARD,
     };
@@ -869,7 +865,6 @@ mod tests {
         ] {
             let m = content_typography_for(sz);
             assert_eq!(m.preset_size, sz);
-            // 严格保持“主标题 > 正文 > 辅助信息”的和谐层级与容器单调递增
             assert!(m.title_font > m.todo_font);
             assert!(m.todo_font > m.meta_font);
             assert_eq!(m.edit_font, m.todo_font);
@@ -888,14 +883,32 @@ mod tests {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         let gpu = SharedGpu::new_warp().expect("WARP SharedGpu 初始化失败");
-        assert_eq!(gpu.content_font_size(), FONT_SIZE_STANDARD);
-        assert!(!gpu.set_content_font_size(13));
-        assert!(gpu.set_content_font_size(16));
-        assert_eq!(gpu.content_font_size(), FONT_SIZE_EXTRA_LARGE);
+        assert_eq!(gpu.content_metrics().preset_size, FONT_SIZE_STANDARD);
+        gpu.set_content_font_size(13);
+        assert_eq!(gpu.content_metrics().preset_size, FONT_SIZE_STANDARD);
+        gpu.set_content_font_size(16);
+        assert_eq!(gpu.content_metrics().preset_size, FONT_SIZE_EXTRA_LARGE);
         assert_eq!(gpu.content_metrics().edit_win_w, 304.0);
         assert_eq!(gpu.content_metrics().phrase_win_w, 348.0);
-        // 越界小值自动吸附到“小 (12)”
-        assert!(gpu.set_content_font_size(10));
-        assert_eq!(gpu.content_font_size(), FONT_SIZE_SMALL);
+        gpu.set_content_font_size(10);
+        assert_eq!(gpu.content_metrics().preset_size, FONT_SIZE_SMALL);
+    }
+
+    #[test]
+    fn with_utf16_handles_stack_boundary_heap_fallback_and_surrogate_pairs() {
+        with_utf16("", |u| assert!(u.is_empty()));
+
+        for n in [255usize, 256, 257, 512] {
+            let s: String = "中".repeat(n);
+            let expected: Vec<u16> = s.encode_utf16().collect();
+            with_utf16(&s, |u| assert_eq!(u, expected.as_slice()));
+        }
+
+        // 255 个单码元字符 + 1 个双码元 Emoji（共 257 个 UTF-16 单元，跨越 256 栈边界）
+        let mut straddle = "A".repeat(255);
+        straddle.push('😀');
+        let expected_straddle: Vec<u16> = straddle.encode_utf16().collect();
+        assert_eq!(expected_straddle.len(), 257);
+        with_utf16(&straddle, |u| assert_eq!(u, expected_straddle.as_slice()));
     }
 }

@@ -1,11 +1,7 @@
-//! Msftedit.dll 无窗口富文本服务（`ITextServices2` + `ITextHost2` + `TXTBIT_D2DDWRITE`）正式封装。
-//!
-//! 实机排雷底线（见 `research/02-windows-rs-com-apis.md`）：
-//! 1. `windows 0.62.2` 中 `ITextServices2` / `ITextHost` / `ITextHost2` 编译期 IID 为全零，须从 `msftedit.dll` 动态读取；
-//! 2. 严禁开启 `TXTBIT_ADVANCEDINPUT (0x2000_0000)`，改用 `TXTBIT_D2DDWRITE | TXTBIT_AUTOWORDSEL | TXTBIT_SAVESELECTION`；
-//! 3. `TxDrawD2D` 期间必须将 `d2d_ctx.SetDpi(dc_dpi, dc_dpi)`，绘制逻辑光标切回 `96 DPI`；
-//! 4. `th_get_extent` 与 `CHARFORMAT2W::yHeight` 统一按 `system_dc_dpi()` 换算；
-//! 5. `Shift+Enter` 用 `EM_REPLACESEL` 插入 `\r\n`，`TxGetText` 不剥离末尾换行；未聚焦禁用容器默认高度作为 `caret_h`。
+//! 1. windows 0.62.2 中 ITextServices2/ITextHost/ITextHost2 编译期 IID 为全零，须从 msftedit.dll 动态读取；
+//! 2. 严禁开启 TXTBIT_ADVANCEDINPUT (0x2000_0000)；
+//! 3. TxDrawD2D 期间须设 d2d_ctx.SetDpi(dc_dpi, dc_dpi)，绘制逻辑光标切回 96 DPI；
+//! 4. th_get_extent 与 CHARFORMAT2W::yHeight 统一按 system_dc_dpi() 换算。
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -50,12 +46,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateCaret, DestroyCaret, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, GWL_EXSTYLE, GWL_STYLE,
-    GetCaretBlinkTime, GetWindowLongW, HCURSOR, HideCaret, IDC_IBEAM, KillTimer, LoadCursorW,
-    SCROLL_WINDOW_FLAGS, SCROLLBAR_CONSTANTS, SetCaretPos, SetCursor, SetTimer, ShowCaret, WM_CHAR,
-    WM_DEADCHAR, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL, WM_IME_CONTROL,
-    WM_IME_ENDCOMPOSITION, WM_IME_KEYDOWN, WM_IME_KEYUP, WM_IME_NOTIFY, WM_IME_REQUEST,
-    WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUTLANGCHANGE,
+    CreateCaret, DefWindowProcW, DestroyCaret, ES_AUTOHSCROLL, ES_AUTOVSCROLL, GWL_EXSTYLE,
+    GWL_STYLE, GetCaretBlinkTime, GetWindowLongW, HCURSOR, HideCaret, IDC_IBEAM, KillTimer,
+    LoadCursorW, SCROLL_WINDOW_FLAGS, SCROLLBAR_CONSTANTS, SetCaretPos, SetCursor, SetTimer,
+    ShowCaret, WM_CHAR, WM_DEADCHAR, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL,
+    WM_IME_CONTROL, WM_IME_ENDCOMPOSITION, WM_IME_KEYDOWN, WM_IME_KEYUP, WM_IME_NOTIFY,
+    WM_IME_REQUEST, WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUTLANGCHANGE,
     WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_UNICHAR,
@@ -63,6 +59,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{
     BOOL, BSTR, Error, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, Result, s, w,
 };
+
+use crate::platform::win_layer::encode_str_wide_nul;
+
+const ISC_SHOWUICOMPOSITIONWINDOW: isize = 0x8000_0000_u32 as isize;
+
+// 剥离 ISC_SHOWUICOMPOSITIONWINDOW，防止系统浮窗与行内预编辑双显
+pub fn finish_ime_message(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    handled: Option<LRESULT>,
+) -> LRESULT {
+    if msg == WM_IME_SETCONTEXT {
+        let stripped = LPARAM(lparam.0 & !ISC_SHOWUICOMPOSITIONWINDOW);
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, stripped) };
+    }
+    handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+}
 
 type CreateTextServicesFn = unsafe extern "system" fn(
     punk_outer: *mut c_void,
@@ -108,7 +123,6 @@ fn get_msftedit() -> Result<&'static MsfteditApi> {
     }
 }
 
-/// 无窗口富文本输入框模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditKind {
     SingleLineSearch { max_chars: u32 },
@@ -142,7 +156,6 @@ struct NativeTextHost {
 
     has_capture: AtomicBool,
     needs_redraw: AtomicBool,
-    text_changed: AtomicBool,
 }
 
 static NATIVE_TEXT_HOST_VTBL: ITextHost2_Vtbl = ITextHost2_Vtbl {
@@ -640,7 +653,7 @@ unsafe extern "system" fn th_get_scroll_bars(this: *mut c_void, pdwscrollbar: *m
 
 unsafe extern "system" fn th_get_password_char(_this: *mut c_void, pch: *mut i8) -> HRESULT {
     if !pch.is_null() {
-        // Unicode 宿主下 msftedit 传入的是 WCHAR* (2 字节)，必须写满 u16 防止高字节未初始化
+        // Unicode 宿主下 msftedit 传入 WCHAR* (2 字节)，必须写满 u16 防高字节未初始化
         unsafe {
             ptr::write_unaligned(pch.cast::<u16>(), 0u16);
         }
@@ -696,11 +709,8 @@ unsafe extern "system" fn th_get_property_bits(
     S_OK
 }
 
-unsafe extern "system" fn th_notify(this: *mut c_void, inotify: u32, _pv: *mut c_void) -> HRESULT {
+unsafe extern "system" fn th_notify(this: *mut c_void, _inotify: u32, _pv: *mut c_void) -> HRESULT {
     let host = unsafe { host_ref(this) };
-    if inotify == EN_CHANGE {
-        host.text_changed.store(true, Ordering::Relaxed);
-    }
     host.needs_redraw.store(true, Ordering::Relaxed);
     S_OK
 }
@@ -909,7 +919,6 @@ fn build_para_format() -> PARAFORMAT {
     }
 }
 
-/// 计算单行输入框在物理像素下的垂直居中内部文本区域（与 `Microsoft YaHei UI` 单行实测行高对齐）。
 pub fn compute_single_line_centered_rect_px(
     frame_x_dip: f32,
     frame_y_dip: f32,
@@ -938,7 +947,6 @@ pub fn compute_single_line_centered_rect_px(
     }
 }
 
-/// 正式版无窗口 `Msftedit` 富文本输入框。
 pub struct WindowlessRichEdit {
     host_ptr: *mut NativeTextHost,
     its2: Option<ITextServices2>,
@@ -987,11 +995,9 @@ impl WindowlessRichEdit {
             last_caret_touch_ms: Cell::new(Instant::now()),
             has_capture: AtomicBool::new(false),
             needs_redraw: AtomicBool::new(true),
-            text_changed: AtomicBool::new(false),
         });
         let host_ptr = Box::into_raw(host_box);
 
-        // RAII 守卫确保初始化任何步骤失败（含 OnTxPropertyBitsChange?）都必定释放 host_ptr，杜绝内存泄漏
         struct HostInitGuard(*mut NativeTextHost);
         impl Drop for HostInitGuard {
             fn drop(&mut self) {
@@ -1058,7 +1064,6 @@ impl WindowlessRichEdit {
                     | TXTBIT_MAXLENGTHCHANGE,
             );
 
-            // 初始化成功，移交所有权给 Self
             host_guard.0 = ptr::null_mut();
             Ok(Self {
                 host_ptr,
@@ -1123,10 +1128,6 @@ impl WindowlessRichEdit {
         self.host().needs_redraw.swap(false, Ordering::Relaxed)
     }
 
-    pub fn take_text_changed(&self) -> bool {
-        self.host().text_changed.swap(false, Ordering::Relaxed)
-    }
-
     pub fn set_bounds_and_theme(&mut self, rect_px: RECT, dpi: u32, is_dark: bool) {
         let h = self.host();
         let old_rc = h.rect_px.get();
@@ -1153,7 +1154,6 @@ impl WindowlessRichEdit {
         }
     }
 
-    /// 动态调整输入框内容字号（DIP），并通知无窗口富文本重新排版与重绘。
     pub fn set_font_dip(&mut self, font_dip: f32) {
         if (self.font_dip - font_dip).abs() < 0.05 {
             return;
@@ -1220,7 +1220,7 @@ impl WindowlessRichEdit {
     }
 
     pub fn set_text(&mut self, text: &str, clear_undo: bool) {
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide = encode_str_wide_nul(text);
         unsafe {
             let _ = self.its2().TxSetText(PCWSTR(wide.as_ptr()));
             if clear_undo {
@@ -1230,7 +1230,6 @@ impl WindowlessRichEdit {
                     .TxSendMessage(EM_EMPTYUNDOBUFFER, WPARAM(0), LPARAM(0), &mut lres);
             }
         }
-        self.host().text_changed.store(false, Ordering::Relaxed);
         self.host().needs_redraw.store(true, Ordering::Relaxed);
     }
 
@@ -1270,7 +1269,6 @@ impl WindowlessRichEdit {
         self.set_selection(0, -1);
     }
 
-    /// 多行编辑框 `Shift+Enter` 插入可撤销标准 `\r\n`。
     pub fn insert_newline_undoable(&mut self) {
         let crlf: [u16; 3] = ['\r' as u16, '\n' as u16, 0];
         unsafe {
@@ -1284,11 +1282,9 @@ impl WindowlessRichEdit {
         }
         let h = self.host();
         h.last_caret_touch_ms.set(Instant::now());
-        h.text_changed.store(true, Ordering::Relaxed);
         h.needs_redraw.store(true, Ordering::Relaxed);
     }
 
-    /// 将外框内边距上的鼠标客户区坐标钳制至 `TxGetClientRect` 内部。
     pub fn clamp_client_lparam(&self, lparam: LPARAM) -> LPARAM {
         let rc = self.rect_px();
         if rc.right <= rc.left + 1 || rc.bottom <= rc.top + 1 {
@@ -1301,7 +1297,6 @@ impl WindowlessRichEdit {
         LPARAM((((cy as i16 as u16) as isize) << 16) | ((cx as i16 as u16) as isize))
     }
 
-    /// 测量多行控件在指定折行宽度下的自然高度（含软折行，返回前严格恢复原 `rect_px`）。
     pub fn measure_natural_height_px(&self, width_px: i32) -> i32 {
         unsafe {
             let h = self.host();
@@ -1347,9 +1342,7 @@ impl WindowlessRichEdit {
                 &mut ascent,
             );
 
-            // 使用与 Microsoft YaHei UI 实测渲染行高对齐的稳定行高：
-            // 单行按 1.275 × font_px 精确取整保证垂直居中误差 <= 1px；
-            // 多行按 1.28 × font_px 向上取整，杜绝因 1px 亚像素短缺触发 ES_AUTOVSCROLL 整行下滚
+            // 1.275/1.28 对齐 YaHei UI 实测行高，多行向上取整以防差 1px 触发 ES_AUTOVSCROLL 误滚
             let scale = h.dpi.get() as f32 / 96.0;
             let by_lines = if visual_lines <= 1 {
                 (self.font_dip * 1.275 * scale).round().max(12.0) as i32
@@ -1370,12 +1363,8 @@ impl WindowlessRichEdit {
         }
     }
 
-    /// 当内容总高度未超出当前视口时，复位 `ES_AUTOVSCROLL` 残留的垂直滚动偏移，
-    /// 并迫使 RichEdit 基于新视口高度重新上报完整光标高度。
-    ///
-    /// 说明：无窗口且无 `WS_VSCROLL` 的 `Msftedit` 会忽略 `EM_SETSCROLLPOS`，
-    /// 通过先将选区移至文档开头 `(0, 0)` 强制归顶，再立即恢复原选区，
-    /// 既能在单帧内 100% 归零垂直滚动并刷新光标高度，又不修改文本、不污染撤销栈。
+    // 无窗口且无 WS_VSCROLL 的 Msftedit 会忽略 EM_SETSCROLLPOS；
+    // 先将选区移至 (0, 0) 再恢复，可在不污染撤销栈的前提下归零滚动并刷新光标高度。
     pub fn reset_scroll_top_and_refresh_caret(&mut self) {
         let (sel_min, sel_max) = self.get_selection();
         if sel_min != 0 || sel_max != 0 {
@@ -1418,7 +1407,7 @@ impl WindowlessRichEdit {
     ) -> Option<LRESULT> {
         // 剥离 ISC_SHOWUICOMPOSITIONWINDOW，防止系统浮窗与行内预编辑双显
         let adjusted_lparam = if msg == WM_IME_SETCONTEXT {
-            LPARAM(lparam.0 & !(0x8000_0000_u32 as isize))
+            LPARAM(lparam.0 & !ISC_SHOWUICOMPOSITIONWINDOW)
         } else {
             lparam
         };
@@ -1887,7 +1876,6 @@ mod tests {
                 )
                 .expect("WindowlessRichEdit 创建失败");
 
-                // 1. 新打开空文本：光标在输入框内上下对称居中（误差 <= 1px）
                 let nat_px = edit.measure_natural_height_px(inner_w);
                 let frame_b =
                     ((42.0 + (nat_px as f32 / scale).max(min_inner) + 14.0) * scale).round() as i32;
@@ -1912,7 +1900,6 @@ mod tests {
                     "DPI={dpi} 空文本光标未垂直居中: top_gap={top_gap}px, bot_gap={bot_gap}px, ch={ch}, nat_px={nat_px}"
                 );
 
-                // 2. 连续按 10 次换行并逐步扩容：首行不被滚出、光标不缩成短棍、底部无多余空白
                 let min_expected_caret_h = (font_dip * 1.2 * scale).floor() as i32;
                 for step in 1..=10 {
                     edit.insert_newline_undoable();
@@ -1954,7 +1941,6 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-            // 覆盖 4 档字号的搜索框尺寸与 4 档系统 DPI
             let presets = [
                 (116.0f32, 24.0f32, 10.5f32),
                 (124.0f32, 26.0f32, 11.5f32),

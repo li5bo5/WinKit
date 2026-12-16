@@ -1,6 +1,3 @@
-/// 窗口置顶与鼠标穿透强不变式状态机。
-///
-/// 强不变式：**穿透必置顶，取消置顶必退穿透**（严禁出现 `(!is_pinned && is_pass_through)`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LayerState {
     is_pinned: bool,
@@ -8,7 +5,6 @@ pub struct LayerState {
 }
 
 impl LayerState {
-    /// 从持久化配置构造并自动归一化非法组合。
     pub fn from_persisted(is_pinned: bool, is_pass_through: bool) -> Self {
         let mut s = Self {
             is_pinned,
@@ -28,7 +24,6 @@ impl LayerState {
         self.is_pass_through
     }
 
-    /// 设置置顶状态；取消置顶时强制退出穿透。
     pub fn set_pinned(&mut self, pinned: bool) {
         self.is_pinned = pinned;
         if !pinned {
@@ -36,7 +31,6 @@ impl LayerState {
         }
     }
 
-    /// 设置鼠标穿透状态；开启穿透时自动开启置顶。
     pub fn set_pass_through(&mut self, pass_through: bool) {
         self.is_pass_through = pass_through;
         if pass_through {
@@ -53,7 +47,6 @@ impl LayerState {
     }
 }
 
-/// 逻辑像素（DIP）矩形。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RectDip {
     pub left: f64,
@@ -85,7 +78,6 @@ impl RectDip {
     }
 }
 
-/// 物理像素矩形。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RectPx {
     pub left: i32,
@@ -113,7 +105,6 @@ impl RectPx {
     }
 }
 
-/// 待办主窗口默认尺寸与右上角初始定位（`280 × 364`，距工作区右上角内缩 `20 DIP`）。
 pub fn default_todo_bounds(primary_work_area: RectDip) -> RectDip {
     const W: f64 = 280.0;
     const H: f64 = 364.0;
@@ -125,7 +116,6 @@ pub fn default_todo_bounds(primary_work_area: RectDip) -> RectDip {
     )
 }
 
-/// 校验保存的窗口坐标在当前多屏拓扑中是否可见（对齐 C# `IsWindowBoundsVisible`）。
 pub fn is_window_bounds_visible(
     bounds: RectDip,
     virtual_screen: RectDip,
@@ -162,12 +152,6 @@ pub fn is_window_bounds_visible(
         .any(|m| m.contains(title_probe.0, title_probe.1) || m.contains(center_probe.0, center_probe.1))
 }
 
-/// 跨屏拖拽松手后的四边约束回弹公式（对齐 C# `NativeMethods.DragMoveWithBounds`）。
-///
-/// - 相邻屏幕间距 `<= 4px` 且正交方向重叠时合并延伸有效边界；
-/// - 左右外边缘最少保留 `1/5` 窗口宽度；
-/// - 上外边缘 100% 严禁越过窗口水平中心所在屏幕列的最高顶边；
-/// - 下外边缘最少保留 `2/5` 窗口高度。
 pub fn clamp_drag_bounds(window: RectPx, cur_work: RectPx, all_works: &[RectPx]) -> (i32, i32) {
     let mut min_area_left = cur_work.left;
     let mut max_area_right = cur_work.right;
@@ -204,7 +188,7 @@ pub fn clamp_drag_bounds(window: RectPx, cur_work: RectPx, all_works: &[RectPx])
     let left_high = max_area_right - min_keep_w;
     let new_left = window.left.clamp(left_low, left_high.max(left_low));
 
-    // 计算窗口水平中心所在屏幕列的最高工作区顶边，防止错位副屏导致标题栏越出上沿
+    // 按窗口水平中心所在屏幕列限制顶边，防止错位多屏下标题栏越出屏幕上沿
     let center_x = new_left + width / 2;
     let column_top = all_works
         .iter()
@@ -220,7 +204,6 @@ pub fn clamp_drag_bounds(window: RectPx, cur_work: RectPx, all_works: &[RectPx])
     (new_left, new_top)
 }
 
-/// 计算剪贴板 / 常用短语浮窗防溢出弹出坐标（物理像素，对齐 C# `ShowPopupAtPoint`）。
 pub fn compute_popup_position(
     anchor_x: i32,
     anchor_y: i32,
@@ -251,7 +234,6 @@ pub fn compute_popup_position(
     (x, y)
 }
 
-/// 待办拖拽排序边缘自动滚屏速度（距顶/底 `36px` 内，速度 `±2.0..=9.0px`）。
 pub fn compute_drag_scroll_step(rel_y: f32, list_height: f32) -> f32 {
     const EDGE_ZONE: f32 = 36.0;
     if list_height <= 0.0 {
@@ -268,7 +250,6 @@ pub fn compute_drag_scroll_step(rel_y: f32, list_height: f32) -> f32 {
     }
 }
 
-/// 待办拖拽目标插槽计算（仅在滚动已到顶/到底时启用 `<= 6px` 吸顶/吸底，避免长列表滚屏途中误跳首末项）。
 pub fn compute_drag_target_index(
     drag_top: f32,
     drag_height: f32,
@@ -325,15 +306,11 @@ mod tests {
         let main_mon = RectPx::new(0, 0, 1920, 1040);
         let all = [left_mon, main_mon];
 
-        // 拖到左副屏远超左边界与上边界（左副屏顶边为 200）
         let win = RectPx::new(-2300, 50, -2300 + 280, 50 + 364);
         let (x, y) = clamp_drag_bounds(win, left_mon, &all);
-        // minKeepW = 280 / 5 = 56 -> 最左 -1920 - (280 - 56) = -2144
         assert_eq!(x, -2144);
-        // 中心在左副屏，顶边不得越过 200
         assert_eq!(y, 200);
 
-        // 拖出主屏下边界：minKeepH = 364 * 2 / 5 = 145 -> 最大 top = 1040 - 145 = 895
         let low_win = RectPx::new(500, 1000, 780, 1364);
         let (_, y2) = clamp_drag_bounds(low_win, main_mon, &all);
         assert_eq!(y2, 895);
@@ -361,12 +338,9 @@ mod tests {
 
     #[test]
     fn drag_target_does_not_snap_to_ends_while_not_at_scroll_boundary() {
-        // 模拟已向下滚动 100px 后的 6 条等高（40px）列表，前两条已在视口上方
         let centers = [-80.0, -40.0, 0.0, 40.0, 80.0, 120.0];
-        // 未滚到顶时贴近视口顶边（drag_top = 2.0）仅越过索引 2/3，绝不强吸到 0
         let target_mid = compute_drag_target_index(2.0, 40.0, 140.0, &centers, 4, false, false);
         assert_eq!(target_mid, 3);
-        // 已滚到顶时贴近视口顶边才吸到 0
         let target_top = compute_drag_target_index(2.0, 40.0, 140.0, &centers, 4, true, false);
         assert_eq!(target_top, 0);
     }

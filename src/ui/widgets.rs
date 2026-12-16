@@ -1,5 +1,3 @@
-//! 8 窗口共享最小 Direct2D 自绘原语（变体 B 无界冰晶流 · MinimalHairline）。
-
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
 };
@@ -13,13 +11,12 @@ use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::platform::theme_sys::ThemePalette;
-use crate::ui::gpu::SharedGpu;
+use crate::ui::gpu::{SharedGpu, with_utf16};
 use crate::ui::tokens::{
     EmptyGlyph, H_PAD, RADIUS_CARD, RADIUS_CONTROL, RADIUS_MINI_BTN, RADIUS_WINDOW,
     draw_empty_glyph, draw_icon_check,
 };
 
-/// 轻量 DIP 矩形与命中测试辅助。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RectF {
     pub x: f32,
@@ -70,7 +67,7 @@ impl RectF {
     }
 
     #[inline]
-    pub fn to_d2d(&self) -> D2D_RECT_F {
+    pub fn to_d2d(self) -> D2D_RECT_F {
         D2D_RECT_F {
             left: self.x,
             top: self.y,
@@ -80,7 +77,6 @@ impl RectF {
     }
 }
 
-/// 渲染统一窗口外壳：圆角纯半透明底色 + 1px 内高光描边 + 可选置顶微光蓝线 `1.5px`。
 pub fn draw_window_shell(
     ctx: &ID2D1DeviceContext,
     width_dip: f32,
@@ -138,7 +134,6 @@ pub fn draw_window_shell(
                 }
             }
         } else if width_dip > RADIUS_WINDOW * 2.0 + 4.0 {
-            // 非置顶态顶部 1px 内侧光学受光微高光（位于边框内侧 y = 1..2，两端羽化淡出，避免覆盖浅色外描边）
             let hl_left = RADIUS_WINDOW;
             let hl_right = width_dip - RADIUS_WINDOW;
             let mut c0 = palette.window_top_highlight;
@@ -174,7 +169,6 @@ pub fn draw_window_shell(
     }
 }
 
-/// 绘制裁剪文本的快捷封装。
 pub fn draw_text(
     ctx: &ID2D1DeviceContext,
     text: &str,
@@ -185,11 +179,10 @@ pub fn draw_text(
     if rect.w <= 0.5 || rect.h <= 0.5 {
         return;
     }
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    unsafe {
+    with_utf16(text, |wide| unsafe {
         if let Ok(brush) = ctx.CreateSolidColorBrush(&color, None) {
             ctx.DrawText(
-                &wide,
+                wide,
                 fmt,
                 &rect.to_d2d(),
                 &brush,
@@ -197,10 +190,9 @@ pub fn draw_text(
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
         }
-    }
+    });
 }
 
-/// 绘制按钮悬停/按下圆角微背板（用于标题栏按钮或行内操作图标）。
 pub fn draw_icon_btn_bg(
     ctx: &ID2D1DeviceContext,
     rect: RectF,
@@ -232,7 +224,6 @@ pub fn draw_icon_btn_bg(
     }
 }
 
-/// 绘制标准 / 品牌主色胶囊按钮（Win11 Fluent 2 双阶立体描边 + `Pressed` 按下微沉反馈）。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_pill_button(
     ctx: &ID2D1DeviceContext,
@@ -250,7 +241,6 @@ pub fn draw_pill_button(
     );
 }
 
-/// 绘制带克制悬停/按下警示反馈的次级胶囊按钮（静止态柔和统一，悬停/按下态警示描边与文字防误触）。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_danger_pill_button(
     ctx: &ID2D1DeviceContext,
@@ -346,7 +336,6 @@ fn draw_pill_button_styled(
             };
             ctx.DrawRoundedRectangle(&stroke_rr, &brush, 1.0, None);
         }
-        // Win11 Fluent 2 微立体底边阴影（按下态或禁用态收平，严格限于圆角直边内不溢出）
         if !eff_press && !disabled && rect.w > RADIUS_CONTROL * 2.0 + 2.0 {
             let bevel_l = rect.x + RADIUS_CONTROL;
             let bevel_r = rect.right() - RADIUS_CONTROL;
@@ -401,12 +390,10 @@ fn draw_pill_button_styled(
     draw_text(ctx, label, &fmt_btn, label_rc, fg);
 }
 
-/// 绘制卡片容器（`8 DIP` 圆角，`0.5` 内缩锐利描边）。
 pub fn draw_card(ctx: &ID2D1DeviceContext, rect: RectF, palette: &ThemePalette) {
     draw_card_interactive(ctx, rect, false, palette);
 }
 
-/// 绘制支持悬停边框提亮的卡片容器（用于待办历史条目卡）。
 pub fn draw_card_interactive(
     ctx: &ID2D1DeviceContext,
     rect: RectF,
@@ -439,7 +426,6 @@ pub fn draw_card_interactive(
     }
 }
 
-/// 绘制卡片内部极淡行间水平分隔线（半像素对齐防发虚）。
 pub fn draw_card_divider(
     ctx: &ID2D1DeviceContext,
     y: f32,
@@ -464,7 +450,6 @@ pub fn draw_card_divider(
     }
 }
 
-/// 绘制 Windows 11 原生紧凑胶囊拨动开关（`ToggleSwitch`，`36×18 DIP`，纯事件驱动零定时器）。
 pub fn draw_toggle_switch(
     ctx: &ID2D1DeviceContext,
     rect: RectF,
@@ -580,7 +565,6 @@ pub fn draw_toggle_switch(
     }
 }
 
-/// 绘制下拉选择器外框（`6 DIP` 圆角 + `0.5` 内缩锐利细描边，无底部强调横条）。
 pub fn draw_dropdown_frame(
     ctx: &ID2D1DeviceContext,
     rect: RectF,
@@ -644,7 +628,6 @@ pub fn draw_dropdown_frame(
     }
 }
 
-/// 绘制文本输入框外框（`6 DIP` 圆角，`1px` 清爽细描边，聚焦时整圈微提亮无底部附加条）。
 pub fn draw_input_frame(
     ctx: &ID2D1DeviceContext,
     rect: RectF,
@@ -655,7 +638,6 @@ pub fn draw_input_frame(
     draw_input_frame_tinted(ctx, rect, focused, hovered, false, palette);
 }
 
-/// 带可选柔和聚焦底色的输入框/热键框外框（`focus_tint = true` 供热键录入态凸显激活反馈）。
 pub fn draw_input_frame_tinted(
     ctx: &ID2D1DeviceContext,
     rect: RectF,
@@ -699,7 +681,6 @@ pub fn draw_input_frame_tinted(
     }
 }
 
-/// 绘制变体 B 极简分割线（距左右各 `16 DIP`）。
 pub fn draw_hairline_separator(
     ctx: &ID2D1DeviceContext,
     y: f32,
@@ -715,7 +696,6 @@ pub fn draw_hairline_separator(
     );
 }
 
-/// 绘制自定义左右端点的极简 1px 水平分割线（半像素对齐防发虚）。
 pub fn draw_hairline_separator_inset(
     ctx: &ID2D1DeviceContext,
     y: f32,
@@ -740,7 +720,6 @@ pub fn draw_hairline_separator_inset(
     }
 }
 
-/// 绘制单轨悬停/选中背板（圆角 `6 DIP`）。
 pub fn draw_row_highlight(
     ctx: &ID2D1DeviceContext,
     rect: RectF,
@@ -750,7 +729,6 @@ pub fn draw_row_highlight(
     draw_row_highlight_state(ctx, rect, selected, false, false, palette);
 }
 
-/// 绘制支持按下态与拖拽浮起描边的列表行背板（圆角 `6 DIP`）。
 pub fn draw_row_highlight_state(
     ctx: &ID2D1DeviceContext,
     rect: RectF,
@@ -794,7 +772,6 @@ pub fn draw_row_highlight_state(
     }
 }
 
-/// 绘制 Windows 11 标志性左侧品牌色选中胶囊竖条（`Selection Pill`，`3×16 DIP`）。
 pub fn draw_selection_pill(ctx: &ID2D1DeviceContext, row_rect: RectF, palette: &ThemePalette) {
     let pill_w = 3.0f32;
     let pill_h = (row_rect.h * 0.48).clamp(12.0, 18.0);
@@ -819,7 +796,6 @@ pub fn draw_selection_pill(ctx: &ID2D1DeviceContext, row_rect: RectF, palette: &
     }
 }
 
-/// 绘制待办项左侧状态圆环（未完成：空心圆环 + 悬停微对钩预览；已完成：柔和实心圆 + 对钩）。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_todo_check_circle(
     ctx: &ID2D1DeviceContext,
@@ -883,7 +859,6 @@ pub fn draw_todo_check_circle(
     }
 }
 
-/// 零离屏内存开销绘制圆角位图缩略图 + `1px` 微描边（使用 `ID2D1BitmapBrush` 单次填充）。
 pub fn draw_rounded_bitmap(
     ctx: &ID2D1DeviceContext,
     bmp: &ID2D1Bitmap1,
@@ -948,7 +923,6 @@ pub fn draw_rounded_bitmap(
     }
 }
 
-/// 绘制统一极简列表空状态（低干扰原生线框徽标 + 主文案 + 可选引导副文案）。
 pub fn draw_empty_state(
     ctx: &ID2D1DeviceContext,
     gpu: &SharedGpu,
@@ -1007,7 +981,6 @@ pub fn draw_empty_state(
     }
 }
 
-/// 绘制常用短语前 9 项行首等宽极简小数字（无底块，居左且支持当前选中行提亮）。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_quick_pick_index(
     ctx: &ID2D1DeviceContext,
@@ -1037,7 +1010,6 @@ pub fn draw_quick_pick_index(
     draw_text(ctx, s, &fmt_idx, RectF::new(x, y, col_w, h), col);
 }
 
-/// 绘制右下角 `12~14 DIP` 精致斜线缩放手柄（置顶态隐藏禁用）。
 pub fn draw_resize_grip(
     ctx: &ID2D1DeviceContext,
     gpu: &SharedGpu,
@@ -1070,7 +1042,6 @@ pub fn draw_resize_grip(
     }
 }
 
-/// 绘制 7px 细滚动条（滑块实宽 5px，圆角 2.5px）。
 pub fn draw_thin_scrollbar(
     ctx: &ID2D1DeviceContext,
     track: RectF,

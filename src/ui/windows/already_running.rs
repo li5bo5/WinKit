@@ -1,7 +1,6 @@
-//! 重复运行提示窗口（`260 × 150`，`Topmost`，居中，模态，`Esc`/`Enter`/`Space` 或失焦关闭）。
-
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -37,12 +36,12 @@ struct AlreadyState {
     shown_at: Instant,
 }
 
+static ALREADY_REG: Once = Once::new();
+
 thread_local! {
     static ALREADY_STATE: RefCell<Option<AlreadyState>> = const { RefCell::new(None) };
-    static ALREADY_REG: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// 模态显示“程序已启动”提示窗，关闭后返回以便进程直接退出。
 pub fn show_already_running_modal(palette: ThemePalette, content_font_size: i32) {
     let Ok(gpu) = SharedGpu::new().map(Rc::new) else {
         return;
@@ -52,11 +51,8 @@ pub fn show_already_running_modal(palette: ThemePalette, content_font_size: i32)
     let win_w = m.already_w;
     let win_h = m.already_h;
 
-    ALREADY_REG.with(|flag| {
-        if !*flag.borrow() {
-            register_window_class(ALREADY_CLASS, Some(already_wnd_proc), false);
-            *flag.borrow_mut() = true;
-        }
+    ALREADY_REG.call_once(|| {
+        register_window_class(ALREADY_CLASS, Some(already_wnd_proc), false);
     });
 
     let (x, y, w_px, h_px, init_dpi) = center_rect_on_primary_px(win_w, win_h);
@@ -221,12 +217,8 @@ unsafe extern "system" fn already_wnd_proc(
                     .and_then(|g| g.as_ref().map(|st| (st.width_dip, st.height_dip)))
             });
             if let Some((aw, ah)) = cur_sz
-                && let Some((new_dpi, _, _)) =
-                    apply_wm_dpichanged(hwnd, wparam, lparam, Some((aw, ah)))
+                && let Some((new_dpi, pw, ph)) = apply_wm_dpichanged(hwnd, wparam, lparam, aw, ah)
             {
-                let scale = new_dpi as f32 / 96.0;
-                let pw = (aw * scale).round().max(1.0) as u32;
-                let ph = (ah * scale).round().max(1.0) as u32;
                 ALREADY_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(st) = guard.as_mut()

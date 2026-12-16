@@ -1,6 +1,3 @@
-//! Win32 窗口层级、桌面驻留（`Progman`）、`Win+D` 免疫、跨进程穿透、遮挡探测、
-//! 多屏拓扑查询与 Explorer 重命名检测适配器。
-
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::OnceLock;
@@ -13,26 +10,25 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, FindWindowW, GA_ROOT, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWLP_HWNDPARENT,
-    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
+    EnumThreadWindows, EnumWindows, FindWindowExW, FindWindowW, GA_ROOT, GUITHREADINFO,
+    GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow, IsWindow,
     IsWindowVisible, SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    WindowFromPoint, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    WindowFromPoint, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, w};
 
 use crate::domain::window_layout::{LayerState, RectDip, RectPx};
 
-/// 将任意 `OsStr` 无损编码为以 `0` 结尾的 UTF-16 宽字符缓冲区（用于 Win32 `*W` 文件路径接口）。
 pub fn encode_wide_nul(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// 将 `&str` 编码为以 `0` 结尾的 UTF-16 宽字符缓冲区。
 pub fn encode_str_wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -40,57 +36,44 @@ pub fn encode_str_wide_nul(s: &str) -> Vec<u16> {
 type StepRecorderFn = fn(&str, &str);
 static STEP_RECORDER: OnceLock<StepRecorderFn> = OnceLock::new();
 
-/// 注册进程级脱敏业务轨迹记录函数（由入口 `main.rs` 启动期注册一次）。
 pub fn register_step_recorder(recorder: StepRecorderFn) {
     let _ = STEP_RECORDER.set(recorder);
 }
 
-/// 记录一条脱敏运行轨迹（严禁传入用户剪贴板/待办/短语正文，仅记录模块与动作状态）。
+// 隐私红线：严禁传入用户剪贴板/待办/短语正文，仅记录脱敏动作
 pub fn record_step(module: &str, action: &str) {
     if let Some(f) = STEP_RECORDER.get() {
         f(module, action);
     }
 }
 
-/// 获取全局系统主屏 DPI 缩放比（虚拟桌面 DIP 坐标原点换算统一基准，防止异构多屏重启漂移）。
+// 虚拟桌面 DIP 坐标统一按主屏缩放比换算，避免异构多屏原点错位与重启漂移
 pub fn primary_dpi_scale() -> f64 {
     (unsafe { GetDpiForSystem().max(96) } as f64) / 96.0
 }
 
-/// 返回当前本地时间标准 ISO-8601 字符串（带本地时区偏移，如 `2026-11-27T11:30:00.123+08:00`）。
 pub fn now_iso8601_local() -> String {
-    unsafe {
-        let st = GetLocalTime();
-        let mut tzi = TIME_ZONE_INFORMATION::default();
-        let mode = GetTimeZoneInformation(&mut tzi);
-        let bias_min = match mode {
-            2 => tzi.Bias + tzi.DaylightBias, // TIME_ZONE_ID_DAYLIGHT
-            1 => tzi.Bias + tzi.StandardBias, // TIME_ZONE_ID_STANDARD
-            _ => tzi.Bias,
-        };
-        // Windows Bias 符号为 UTC - Local，ISO-8601 偏移为 Local - UTC
-        let offset_min = -bias_min;
-        let sign = if offset_min >= 0 { '+' } else { '-' };
-        let abs_min = offset_min.abs();
-        let oh = abs_min / 60;
-        let om = abs_min % 60;
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}{}{:02}:{:02}",
-            st.wYear,
-            st.wMonth,
-            st.wDay,
-            st.wHour,
-            st.wMinute,
-            st.wSecond,
-            st.wMilliseconds,
-            sign,
-            oh,
-            om
-        )
-    }
+    let st = unsafe { GetLocalTime() };
+    let offset_min = (crate::domain::model::local_utc_offset_secs() / 60) as i32;
+    let sign = if offset_min >= 0 { '+' } else { '-' };
+    let abs_min = offset_min.abs();
+    let oh = abs_min / 60;
+    let om = abs_min % 60;
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}{}{:02}:{:02}",
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wHour,
+        st.wMinute,
+        st.wSecond,
+        st.wMilliseconds,
+        sign,
+        oh,
+        om
+    )
 }
 
-/// 当前 UTC Unix 秒数。
 pub fn now_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -98,7 +81,6 @@ pub fn now_epoch_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// 零堆分配检测窗口类名是否等于指定 ASCII 类名（忽略大小写，适用于钩子热路径）。
 fn class_name_eq_ascii_ignore_case(hwnd: HWND, expected: &[u8]) -> bool {
     if hwnd.0.is_null() {
         return false;
@@ -114,31 +96,91 @@ fn class_name_eq_ascii_ignore_case(hwnd: HWND, expected: &[u8]) -> bool {
         .all(|(&wch, &exp)| wch < 128 && (wch as u8).eq_ignore_ascii_case(&exp))
 }
 
-/// 将待办主窗口 Owner 挂载至系统桌面宿主 `Progman`（实现 `Win+D` 桌面免疫）。
-pub fn bind_owner_to_progman(hwnd: HWND) {
+pub fn is_desktop_class_window(hwnd: HWND) -> bool {
+    class_name_eq_ascii_ignore_case(hwnd, b"Progman")
+        || class_name_eq_ascii_ignore_case(hwnd, b"WorkerW")
+}
+
+// Win11 24H2 的 SHELLDLL_DefView 位于 Progman 下，Win10/23H2 位于顶层 WorkerW 下
+fn find_desktop_host_window() -> Option<HWND> {
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), None).ok().filter(|h| !h.is_invalid());
+        if let Some(pm) = progman
+            && let Ok(def_view) = FindWindowExW(Some(pm), None, w!("SHELLDLL_DefView"), None)
+            && !def_view.0.is_null()
+        {
+            return Some(pm);
+        }
+
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if let Ok(def_view) =
+                unsafe { FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None) }
+                && !def_view.0.is_null()
+            {
+                let out = unsafe { &mut *(lparam.0 as *mut Option<HWND>) };
+                *out = Some(hwnd);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+
+        let mut found: Option<HWND> = None;
+        let _ = EnumWindows(
+            Some(enum_cb),
+            LPARAM((&mut found as *mut Option<HWND>) as isize),
+        );
+        found.or(progman)
+    }
+}
+
+fn is_desktop_above_window(hwnd: HWND) -> Option<HWND> {
     if hwnd.0.is_null() {
-        return;
+        return None;
+    }
+    let desktop = find_desktop_host_window()?;
+    if desktop == hwnd {
+        return None;
     }
     unsafe {
-        if let Ok(progman) = FindWindowW(w!("Progman"), None)
-            && !progman.is_invalid()
-        {
-            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, progman.0 as isize);
+        let mut cur = hwnd;
+        for _ in 0..512 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                break;
+            };
+            if prev.0.is_null() {
+                break;
+            }
+            if prev == desktop {
+                return Some(desktop);
+            }
+            cur = prev;
         }
     }
+    None
 }
 
-/// 解除待办主窗口的 `Progman` 宿主绑定（置顶前必需，否则 Owned Window 会被锁在非置顶带）。
-pub fn unbind_owner(hwnd: HWND) {
-    if hwnd.0.is_null() {
-        return;
-    }
+fn place_window_directly_above_desktop(hwnd: HWND, desktop: HWND) {
     unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+        let flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        if let Ok(prev) = GetWindow(desktop, GW_HWNDPREV)
+            && !prev.0.is_null()
+        {
+            if prev == hwnd {
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags | SWP_NOZORDER);
+                return;
+            }
+            let prev_ex = GetWindowLongPtrW(prev, GWL_EXSTYLE) as u32;
+            if (prev_ex & WS_EX_TOPMOST.0) == 0 {
+                let _ = SetWindowPos(hwnd, Some(prev), 0, 0, 0, 0, flags);
+                return;
+            }
+        }
+        // 桌面已位于非置顶层最顶部（Win+D 态）：通过 TOPMOST -> NOTOPMOST 落位其正上方
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
     }
 }
 
-/// 在 `RefCell` 无借用环境下同步待办窗口的置顶与跨进程穿透层级。
 pub fn sync_todo_layer_outside_borrow(
     hwnd: HWND,
     layer: LayerState,
@@ -174,40 +216,53 @@ pub fn sync_todo_layer_outside_borrow(
             };
 
         if layer.is_pinned() {
-            unbind_owner(hwnd);
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
         } else if force_above_desktop {
-            unbind_owner(hwnd);
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
             let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
-            bind_owner_to_progman(hwnd);
         } else {
             let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
-            bind_owner_to_progman(hwnd);
         }
     }
 }
 
-/// 双阶段 Z-Order 刷新，确保待办窗口在 `Win+D` 后跃居桌面图标层之上。
+pub fn ensure_window_above_desktop_if_covered(hwnd: HWND, is_pinned: bool) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    if is_pinned {
+        unsafe {
+            let flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        }
+        return true;
+    }
+    if let Some(desktop) = is_desktop_above_window(hwnd) {
+        place_window_directly_above_desktop(hwnd, desktop);
+        return true;
+    }
+    false
+}
+
 pub fn ensure_window_above_desktop(hwnd: HWND, is_pinned: bool) {
     if hwnd.0.is_null() {
         return;
     }
-    unsafe {
-        let flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-        if is_pinned {
-            unbind_owner(hwnd);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-        } else {
-            unbind_owner(hwnd);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
-            bind_owner_to_progman(hwnd);
+    if !ensure_window_above_desktop_if_covered(hwnd, is_pinned) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+            );
         }
     }
 }
 
-/// 物理遮挡探测算法（对齐 `Todo/MainWindow.xaml.cs:L586-L613`）。
 pub fn is_window_uncovered(
     hwnd: HWND,
     is_visible: bool,
@@ -250,15 +305,20 @@ pub fn is_window_uncovered(
     }
 }
 
-/// 穿透前台锁定强制激活目标窗口（`AttachThreadInput` + `SetForegroundWindow`）。
 pub fn force_set_foreground_window(target: HWND) -> bool {
     if target.0.is_null() {
         return false;
     }
     unsafe {
+        if IsHungAppWindow(target).as_bool() {
+            return false;
+        }
         let fg = GetForegroundWindow();
         if fg == target {
             return true;
+        }
+        if !fg.0.is_null() && IsHungAppWindow(fg).as_bool() {
+            return false;
         }
         let fg_tid = if fg.0.is_null() {
             0
@@ -277,7 +337,6 @@ pub fn force_set_foreground_window(target: HWND) -> bool {
     }
 }
 
-/// 检测鼠标指针是否位于窗口顶部感应带（`44 DIP` 高，用于穿透态自动解禁标题栏）。
 pub fn is_cursor_in_header_band(hwnd: HWND, header_h_dip: f32, scale: f32) -> bool {
     if hwnd.0.is_null() {
         return false;
@@ -293,7 +352,6 @@ pub fn is_cursor_in_header_band(hwnd: HWND, header_h_dip: f32, scale: f32) -> bo
     }
 }
 
-/// 枚举所有活动显示器的工作区（物理像素）。
 pub fn enum_monitor_work_areas_px() -> Vec<RectPx> {
     unsafe extern "system" fn cb(
         hmon: HMONITOR,
@@ -325,7 +383,6 @@ pub fn enum_monitor_work_areas_px() -> Vec<RectPx> {
     out
 }
 
-/// 枚举所有活动显示器的工作区（统一按主屏系统缩放比映射至虚拟桌面 DIP 坐标系，杜绝异构多屏原点重叠错位）。
 pub fn enum_monitor_work_areas_dip() -> Vec<RectDip> {
     let s = primary_dpi_scale();
     enum_monitor_work_areas_px()
@@ -341,7 +398,6 @@ pub fn enum_monitor_work_areas_dip() -> Vec<RectDip> {
         .collect()
 }
 
-/// 获取主显示器工作区（逻辑 DIP，与 [`enum_monitor_work_areas_dip`] 同一坐标系）。
 pub fn primary_work_area_dip() -> RectDip {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -356,7 +412,6 @@ pub fn primary_work_area_dip() -> RectDip {
     }
 }
 
-/// 计算全部显示器联合虚拟屏边界（逻辑 DIP）。
 pub fn virtual_screen_dip(monitors: &[RectDip]) -> RectDip {
     if monitors.is_empty() {
         return primary_work_area_dip();
@@ -374,7 +429,6 @@ pub fn virtual_screen_dip(monitors: &[RectDip]) -> RectDip {
     RectDip::new(left, top, (right - left).max(1.0), (bottom - top).max(1.0))
 }
 
-/// 获取物理点所在显示器工作区及 DPI 缩放比。
 pub fn monitor_work_area_for_point_px(pt: POINT) -> (RectPx, f32) {
     unsafe {
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -382,7 +436,6 @@ pub fn monitor_work_area_for_point_px(pt: POINT) -> (RectPx, f32) {
     }
 }
 
-/// 获取窗口所在显示器工作区及 DPI 缩放比。
 pub fn monitor_work_area_for_hwnd_px(hwnd: HWND) -> (RectPx, f32) {
     unsafe {
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -408,7 +461,6 @@ unsafe fn monitor_info_px_and_scale(hmon: HMONITOR) -> (RectPx, f32) {
     }
 }
 
-/// 检测前台窗口是否正处于 Explorer / 桌面文件重命名态（4 类白名单 + `Edit` 焦点检测，全栈零堆分配）。
 pub fn is_explorer_renaming(fg_hwnd: HWND) -> bool {
     if fg_hwnd.0.is_null() {
         return false;
@@ -449,7 +501,6 @@ pub fn is_explorer_renaming(fg_hwnd: HWND) -> bool {
     false
 }
 
-/// 获取目标窗口插入符屏幕物理坐标 `(x, y + 4)`，不可用时回退至鼠标指针坐标 `(x, y)` 并返回 `used_caret`。
 pub fn get_caret_anchor_or_mouse(target_hwnd: HWND) -> (POINT, bool) {
     unsafe {
         if !target_hwnd.0.is_null() {
@@ -460,13 +511,17 @@ pub fn get_caret_anchor_or_mouse(target_hwnd: HWND) -> (POINT, bool) {
                     ..Default::default()
                 };
                 if GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndCaret.0.is_null() {
-                    let mut pt = POINT {
-                        x: gti.rcCaret.left,
-                        y: gti.rcCaret.bottom,
-                    };
-                    if ClientToScreen(gti.hwndCaret, &mut pt).as_bool() && (pt.x != 0 || pt.y != 0)
-                    {
-                        return (POINT { x: pt.x, y: pt.y + 4 }, true);
+                    let rc = gti.rcCaret;
+                    if rc.left != 0 || rc.top != 0 || rc.right != 0 || rc.bottom != 0 {
+                        let mut pt = POINT {
+                            x: rc.left,
+                            y: rc.bottom,
+                        };
+                        if ClientToScreen(gti.hwndCaret, &mut pt).as_bool()
+                            && (pt.x != 0 || pt.y != 0)
+                        {
+                            return (POINT { x: pt.x, y: pt.y + 4 }, true);
+                        }
                     }
                 }
             }
@@ -477,9 +532,7 @@ pub fn get_caret_anchor_or_mouse(target_hwnd: HWND) -> (POINT, bool) {
     }
 }
 
-/// 判断物理屏幕点是否落在当前可见附属弹窗（如剪贴板/常用短语及其同线程最多 6 层 `GW_OWNER` 附属窗口）内部。
-///
-/// 全程使用纯内核 `EnumThreadWindows` 遍历本线程窗口，绝不调用跨进程 `WindowFromPoint`，零卡死摘钩风险。
+// 仅用 EnumThreadWindows 查本线程窗口，禁止调跨进程 WindowFromPoint 以防阻塞
 pub fn is_point_in_auxiliary_popup(pt: POINT, aux_roots: &[HWND]) -> bool {
     struct EnumCtx<'a> {
         pt: POINT,
@@ -504,7 +557,6 @@ pub fn is_point_in_auxiliary_popup(pt: POINT, aux_roots: &[HWND]) -> bool {
             return BOOL(1);
         }
 
-        // 检查窗口本身或其最多 6 层 GW_OWNER 祖先是否归属于任一可见辅助浮窗
         let mut cur = hwnd;
         for _ in 0..6 {
             if cur.0.is_null() {
@@ -512,7 +564,7 @@ pub fn is_point_in_auxiliary_popup(pt: POINT, aux_roots: &[HWND]) -> bool {
             }
             if ctx.aux_roots.contains(&cur) && unsafe { IsWindowVisible(cur).as_bool() } {
                 ctx.matched = true;
-                return BOOL(0); // 找到即终止枚举
+                return BOOL(0);
             }
             match unsafe { GetWindow(cur, GW_OWNER) } {
                 Ok(owner) if !owner.0.is_null() => cur = owner,
@@ -526,7 +578,6 @@ pub fn is_point_in_auxiliary_popup(pt: POINT, aux_roots: &[HWND]) -> bool {
         return false;
     }
 
-    // 快速路径：直接命中任一可见辅助根窗口
     unsafe {
         for &root in aux_roots {
             if root.0.is_null() || !IsWindowVisible(root).as_bool() {
@@ -555,4 +606,27 @@ pub fn is_point_in_auxiliary_popup(pt: POINT, aux_roots: &[HWND]) -> bool {
         );
         ctx.matched
     }
+}
+
+pub fn is_external_process_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid != 0 && pid != std::process::id()
+}
+
+pub fn is_deactivated_to_external(lparam: LPARAM) -> bool {
+    let next = HWND(lparam.0 as *mut std::ffi::c_void);
+    if next.0.is_null() {
+        return true;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(next, Some(&mut pid));
+    }
+    pid != std::process::id()
 }

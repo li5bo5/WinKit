@@ -1,12 +1,10 @@
-//! 剪贴板主窗口（按需可隐，`300×420`，最小 `260×300`，9 字搜索、`Esc` 双段、3 条置顶 FIFO 轮替、Explorer 无焦点唤出、隐藏释纹理）。
-
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
@@ -15,7 +13,6 @@ use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, ID2D1Bitmap1, ID2D1DeviceContext,
 };
-use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -23,16 +20,16 @@ use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_RETURN, VK_TAB, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_SIZENWSE,
-    IsWindow, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED,
-    WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_REQUEST,
-    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WM_UNICHAR,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IDC_SIZENWSE, IsWindow, KillTimer, LoadCursorW,
+    MA_NOACTIVATE, PostMessageW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_IME_CHAR, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_REQUEST, WM_IME_SETCONTEXT,
+    WM_IME_STARTCOMPOSITION, WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WM_UNICHAR, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -55,12 +52,13 @@ use crate::platform::media_crypto::{
     safe_delete_item_files,
 };
 use crate::platform::rich_input::{
-    EditKind, WindowlessRichEdit, compute_single_line_centered_rect_px,
+    EditKind, WindowlessRichEdit, compute_single_line_centered_rect_px, finish_ime_message,
 };
 use crate::platform::theme_sys::ThemePalette;
 use crate::platform::win_layer::{
-    force_set_foreground_window, is_explorer_renaming, monitor_work_area_for_point_px,
-    now_epoch_secs, now_iso8601_local, record_step,
+    force_set_foreground_window, is_deactivated_to_external, is_explorer_renaming,
+    is_external_process_window, monitor_work_area_for_point_px, now_epoch_secs, now_iso8601_local,
+    record_step,
 };
 use crate::storage::jsonl::DebouncedJsonLinesStorage;
 use crate::storage::paths::AppPaths;
@@ -76,9 +74,10 @@ use crate::ui::widgets::{
     draw_thin_scrollbar, draw_window_shell,
 };
 use crate::ui::windows::window_shell::{
-    ResizeSession, apply_wm_dpichanged, begin_caption_drag_and_clamp, notify_storage_fault,
-    paint_window, register_window_class, release_window_capture, set_window_capture,
-    sync_window_dpi_size, track_mouse_leave,
+    ResizeSession, apply_wm_dpichanged, beep_warning, begin_caption_drag_and_clamp,
+    cursor_client_dip, is_screen_point_outside_window, lparam_point_dip, lparam_point_px,
+    notify_storage_fault, paint_window, register_window_class, release_window_capture,
+    set_window_capture, sync_window_dpi_size, track_mouse_leave,
 };
 
 const CLIP_CLASS: PCWSTR = w!("WinKit_ClipboardWindow_v3");
@@ -125,7 +124,6 @@ static CLEANUP_RUNNING: AtomicBool = AtomicBool::new(false);
 static PENDING_NEW_ITEMS: Mutex<Vec<ClipboardItem>> = Mutex::new(Vec::new());
 static PENDING_CLEANUP_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// 获取剪贴板窗口句柄。
 pub fn clipboard_window_hwnd() -> HWND {
     HWND(CLIP_HWND_RAW.load(Ordering::Relaxed) as *mut c_void)
 }
@@ -145,7 +143,9 @@ struct ClipboardState {
     paste_guard: Arc<SelfPasteGuard>,
 
     items: Vec<ClipboardItem>,
+    filtered_indices: Vec<usize>,
     thumb_cache: HashMap<String, ID2D1Bitmap1>,
+    thumb_failed: HashSet<String>,
     thumb_cache_epoch: u64,
     search: WindowlessRichEdit,
     search_keyword: String,
@@ -169,12 +169,12 @@ struct ClipboardState {
     resize: ResizeSession,
 }
 
+static CLIP_REG: Once = Once::new();
+
 thread_local! {
     static CLIP_STATE: RefCell<Option<ClipboardState>> = const { RefCell::new(None) };
-    static CLIP_REG: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// 初始化按需可隐剪贴板主窗口，并按配置启停 400ms 零阻塞剪贴板轮询与后台图片清理。
 pub fn init_clipboard_window(
     gpu: Rc<SharedGpu>,
     settings: AppSettings,
@@ -240,6 +240,7 @@ pub fn init_clipboard_window(
     let surface = WindowSurface::new(&gpu, hwnd).ok();
     let monitoring = settings.paste_enable_monitoring;
     let init_seq = current_clipboard_sequence();
+    let filtered_indices = (0..items.len()).collect();
 
     CLIP_HWND_RAW.store(hwnd.0 as isize, Ordering::Relaxed);
     CLIP_STATE.with(|cell| {
@@ -256,7 +257,9 @@ pub fn init_clipboard_window(
             storage,
             paste_guard,
             items,
+            filtered_indices,
             thumb_cache: HashMap::new(),
+            thumb_failed: HashSet::new(),
             thumb_cache_epoch: init_gpu_epoch,
             search,
             search_keyword: String::new(),
@@ -283,14 +286,12 @@ pub fn init_clipboard_window(
         if monitoring {
             let _ = SetTimer(Some(hwnd), TIMER_POLL_CLIPBOARD, 400, None);
         }
-        // 启动后 10s 首次触发四阶段图片清理，之后每 12h 定时轮询
         let _ = SetTimer(Some(hwnd), TIMER_CLEANUP_INIT, 10_000, None);
         let _ = SetTimer(Some(hwnd), TIMER_CLEANUP_PERIODIC, 12 * 3600 * 1000, None);
     }
     hwnd
 }
 
-/// 切换剪贴板窗口显隐（全局热键触发）。
 pub fn toggle_clipboard_window() {
     let visible = CLIP_STATE.with(|cell| {
         cell.try_borrow()
@@ -305,8 +306,8 @@ pub fn toggle_clipboard_window() {
     }
 }
 
-/// 在鼠标指针向右下偏移 `10 DIP` 防溢出弹出剪贴板窗口（自动识别 Explorer 4 类重命名态启用无焦点模式）。
-pub fn show_clipboard_at_mouse() {
+fn show_clipboard_at_mouse() {
+    poll_clipboard_tick();
     let fg = unsafe { GetForegroundWindow() };
     let no_act = is_explorer_renaming(fg);
     let mut cursor = POINT::default();
@@ -338,6 +339,7 @@ pub fn show_clipboard_at_mouse() {
         if !st.search_keyword.is_empty() {
             st.search_keyword.clear();
             st.search.set_text("", true);
+            rebuild_filtered_indices(st);
         }
 
         let m = st.gpu.content_metrics();
@@ -403,7 +405,6 @@ pub fn show_clipboard_at_mouse() {
     }
 }
 
-/// 隐藏剪贴板窗口，复位固定态并立即释放交换链与全部缩略图纹理池。
 pub fn hide_clipboard_window() {
     let hwnd = CLIP_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -423,7 +424,6 @@ pub fn hide_clipboard_window() {
         st.hovered_row_btn = None;
         st.pressed = None;
         st.search.set_focus(false);
-        // 清空全部 GPU 缩略图纹理与 DXGI 交换链
         st.thumb_cache.clear();
         if let Some(surf) = st.surface.as_mut() {
             surf.release_buffers(&st.gpu);
@@ -440,7 +440,6 @@ pub fn hide_clipboard_window() {
     }
 }
 
-/// `Esc` 双段响应：第 1 段清空搜索框保持展开；第 2 段收起隐藏并复位固定态。
 pub fn handle_clipboard_escape() {
     let cleared_search = CLIP_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -455,6 +454,7 @@ pub fn handle_clipboard_escape() {
         if !st.search_keyword.is_empty() {
             st.search_keyword.clear();
             st.search.set_text("", true);
+            rebuild_filtered_indices(st);
             st.selected_visible_idx = 0;
             st.scroll_offset = 0.0;
             return true;
@@ -470,7 +470,6 @@ pub fn handle_clipboard_escape() {
     }
 }
 
-/// 处理全局鼠标点击外部事件（未固定状态下点击窗口外部自动隐藏）。
 pub fn handle_clipboard_global_mouse_down(screen_x: i32, screen_y: i32) {
     let should_hide = CLIP_STATE.with(|cell| {
         let Ok(guard) = cell.try_borrow() else {
@@ -482,22 +481,13 @@ pub fn handle_clipboard_global_mouse_down(screen_x: i32, screen_y: i32) {
         if !st.is_visible || st.is_pinned_window {
             return false;
         }
-        let mut rc = RECT::default();
-        if unsafe { GetWindowRect(st.hwnd, &mut rc).is_ok() } {
-            !(screen_x >= rc.left
-                && screen_x <= rc.right
-                && screen_y >= rc.top
-                && screen_y <= rc.bottom)
-        } else {
-            false
-        }
+        is_screen_point_outside_window(st.hwnd, screen_x, screen_y)
     });
     if should_hide {
         hide_clipboard_window();
     }
 }
 
-/// 处理无焦点唤出态（Explorer 重命名）由钩子接管的 `Up` / `Down` / `Enter`。
 pub fn handle_clipboard_no_activate_nav(vk: u32) {
     if vk == u32::from(VK_RETURN.0) {
         let vis_idx = CLIP_STATE.with(|cell| {
@@ -518,7 +508,7 @@ pub fn handle_clipboard_no_activate_nav(vk: u32) {
         let Some(st) = guard.as_mut() else {
             return false;
         };
-        let vis_len = filter_clipboard_items(&st.items, &st.search_keyword).len();
+        let vis_len = st.filtered_indices.len();
         if vis_len == 0 {
             return false;
         }
@@ -543,7 +533,6 @@ pub fn handle_clipboard_no_activate_nav(vk: u32) {
     }
 }
 
-/// 当无焦点模式关联的外部重命名目标切走时自动复位（未固定隐藏；已固定则退出无焦点态）。
 pub fn handle_clipboard_no_activate_lost() {
     let action = CLIP_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -599,7 +588,6 @@ fn sync_clipboard_width_for_metrics(
     }
 }
 
-/// 仅刷新剪贴板窗口主题色板与内容字号（用于实时预览与系统配色变更，不触发图片清理也不重置 400ms 轮询）。
 pub fn update_clipboard_theme(palette: ThemePalette) {
     let info = CLIP_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -640,7 +628,6 @@ pub fn update_clipboard_theme(palette: ThemePalette) {
     }
 }
 
-/// 刷新剪贴板配置与主题（按需启停监控、借用外容量落盘、立即触发四阶段图片清理）。
 pub fn apply_clipboard_settings(settings: AppSettings, palette: ThemePalette) {
     let info = CLIP_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -651,6 +638,17 @@ pub fn apply_clipboard_settings(settings: AppSettings, palette: ThemePalette) {
         st.settings = settings;
         st.palette = palette;
         let evicted = enforce_max_text_capacity(&mut st.items, st.settings.paste_max_items);
+        if !evicted.is_empty() {
+            rebuild_filtered_indices(st);
+            let vis_len = st.filtered_indices.len();
+            st.selected_visible_idx = if vis_len == 0 {
+                0
+            } else {
+                st.selected_visible_idx.min(vis_len - 1)
+            };
+            st.hovered_visible_idx = None;
+            st.hovered_row_btn = None;
+        }
         let save_job = (!evicted.is_empty()).then(|| (Arc::clone(&st.storage), st.items.clone()));
         let m = st.gpu.content_metrics();
         let scale = st.dpi as f32 / 96.0;
@@ -706,7 +704,6 @@ pub fn apply_clipboard_settings(settings: AppSettings, palette: ThemePalette) {
     }
 }
 
-/// 待元数据防抖落盘成功后再在后台清理已移除图片条目的磁盘文件（读熔断或写盘失败时严禁删文件）。
 fn schedule_image_files_delete_after_flush(
     storage: Arc<DebouncedJsonLinesStorage<ClipboardItem>>,
     paths: AppPaths,
@@ -728,8 +725,7 @@ fn schedule_image_files_delete_after_flush(
     });
 }
 
-/// 仅清空全部非置顶剪贴板记录（保留全部置顶项、200ms 防抖落盘并待落盘后后台清理普通图片文件，供偏好设置调用）。
-pub fn clear_unpinned_clipboard_items() {
+pub fn clear_unpinned_clipboard_items() -> bool {
     let post = CLIP_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
             return None;
@@ -740,6 +736,7 @@ pub fn clear_unpinned_clipboard_items() {
             return None;
         }
         let removed = clear_unpinned_items(&mut st.items);
+        rebuild_filtered_indices(st);
         let mut files_to_delete: Vec<ClipboardItem> = Vec::new();
         for old in removed {
             if old.is_image() {
@@ -747,6 +744,7 @@ pub fn clear_unpinned_clipboard_items() {
                 files_to_delete.push(old);
             }
         }
+        st.thumb_failed.clear();
         st.selected_visible_idx = 0;
         st.hovered_visible_idx = None;
         st.hovered_row_btn = None;
@@ -773,10 +771,12 @@ pub fn clear_unpinned_clipboard_items() {
         if need_draw {
             render_clipboard();
         }
+        true
+    } else {
+        false
     }
 }
 
-/// 程序退出前同步 Flush 剪贴板存储防抖队列。
 pub fn flush_clipboard_storage() {
     CLIP_STATE.with(|cell| {
         if let Ok(guard) = cell.try_borrow()
@@ -794,7 +794,7 @@ fn trigger_background_image_cleanup() {
     let snapshot = CLIP_STATE.with(|cell| {
         cell.try_borrow().ok().and_then(|g| {
             let st = g.as_ref()?;
-            // 读熔断只读保护态下严禁启动任何后台清理，防止空内存列表误删磁盘历史图片
+            // 读熔断态严禁启动后台清理，防止空内存列表误删磁盘历史图片
             if st.storage.has_read_fault() {
                 return None;
             }
@@ -816,7 +816,6 @@ fn trigger_background_image_cleanup() {
 
     thread::spawn(move || {
         let remove_ids = plan_image_cleanup_ids(&image_items, now_epoch_secs(), days, max_mb);
-        // 阶段 4 孤立清理仅删除未被任何当前记录引用的残留文件；待淘汰记录待 UI 线程移除并落盘后再删文件
         let _ = cleanup_orphan_png_files(&paths, &image_items);
 
         if !remove_ids.is_empty() {
@@ -846,32 +845,29 @@ fn paste_visible_item(visible_idx: usize, from_mouse_click: bool) {
             return None;
         };
         let st = guard.as_mut()?;
-        let item = {
-            let filtered = filter_clipboard_items(&st.items, &st.search_keyword);
-            let (_, item) = filtered.get(visible_idx)?;
-            (*item).clone()
-        };
+        let orig_idx = *st.filtered_indices.get(visible_idx)?;
+        let item = st.items.get(orig_idx)?.clone();
 
         let mut need_redraw = false;
         if st.settings.paste_move_to_top_on_use
             && promote_unpinned_text_to_top(&mut st.items, &item.id, &now_iso8601_local())
         {
+            rebuild_filtered_indices(st);
             st.storage.queue_save(st.items.clone(), CLIP_DEBOUNCE_MS);
-            if let Some(new_vis_idx) = filter_clipboard_items(&st.items, &st.search_keyword)
+            if let Some(new_vis_idx) = st
+                .filtered_indices
                 .iter()
-                .position(|(_, it)| it.id == item.id)
+                .position(|&idx| st.items[idx].id == item.id)
             {
                 st.selected_visible_idx = new_vis_idx;
             }
             if st.is_pinned_window {
-                // 固定展开态保持当前滚动视角不动，方便连续点选相邻条目
                 clamp_scroll(st);
                 if from_mouse_click {
                     sync_hover_from_cursor(st);
                 }
                 need_redraw = true;
             } else {
-                // 非固定普通模式归零滚动偏移，确保下次唤出立即可见刚上浮条目
                 st.scroll_offset = 0.0;
             }
         }
@@ -915,7 +911,6 @@ fn paste_visible_item(visible_idx: usize, from_mouse_click: bool) {
         let _flow = flow_guard;
         let _scope = guard.begin_scope();
 
-        // 无焦点模式点击粘贴时在后台线程等待左键松开，再 PostMessageW 通知 UI 主线程隐窗释放缓冲，绝不阻塞主消息泵
         if defer_hide_to_bg {
             wait_left_mouse_up();
             let h = HWND(clip_hwnd_raw as *mut c_void);
@@ -964,6 +959,8 @@ fn paste_visible_item(visible_idx: usize, from_mouse_click: bool) {
                     "已写入剪贴板（目标窗口已失焦/失效，跳过自动粘贴）"
                 },
             );
+        } else {
+            record_step("Clipboard", "回填写入系统剪贴板失败（剪贴板可能持续被外部占用）");
         }
     });
 }
@@ -1035,7 +1032,7 @@ fn poll_clipboard_tick() {
         if seq == 0 || seq == st.last_handled_seq {
             return None;
         }
-        // 内部回填窗口内仅跳过，绝不推进 last_handled_seq，防止误吞期间到达的新外部复制
+        // 内部回填窗口内仅跳过，绝不推进 last_handled_seq，防止误吞期间的新外部复制
         if st.paste_guard.is_internal_pasting() {
             return None;
         }
@@ -1045,9 +1042,10 @@ fn poll_clipboard_tick() {
         }
 
         match try_read_non_blocking() {
-            ClipboardReadStatus::Busy => None, // 忙则跳过，不更新 seq，留待 400ms 后重抓
+            ClipboardReadStatus::Busy => None,
             ClipboardReadStatus::Other => {
                 st.last_handled_seq = seq;
+                st.paste_guard.reset_last_captured();
                 None
             }
             ClipboardReadStatus::Text(txt) => {
@@ -1077,7 +1075,6 @@ fn poll_clipboard_tick() {
 
     if let Some((img_job, need_draw)) = task {
         if let Some((hwnd_raw, seq_at_capture, paths, guard)) = img_job {
-            // 独立后台 STA 线程提取并保存图片，RAII 守卫确保无论正常结束或异常 unwind 必定复位 image_extracting
             thread::spawn(move || {
                 struct ExtractDoneGuard {
                     hwnd_raw: isize,
@@ -1128,9 +1125,7 @@ fn poll_clipboard_tick() {
 
                 let mut produced: Option<ClipboardItem> = match outcome {
                     ImageCaptureOutcome::Captured(item) => Some(*item),
-                    // 自回填/重复图片被明确豁免时绝不跌入文本回退
                     ImageCaptureOutcome::Exempted => None,
-                    // 仅真实提取失败或超 5MB 被拒，且期间序列号未变时自动回退读取文本
                     ImageCaptureOutcome::Failed => {
                         if current_clipboard_sequence() == seq_at_capture
                             && let Some(fallback_txt) = try_read_text_only_non_blocking()
@@ -1167,6 +1162,7 @@ fn ingest_clipboard_item(st: &mut ClipboardState, item: ClipboardItem) {
         st.settings.paste_enable_text_deduplication,
         st.settings.paste_max_items,
     );
+    rebuild_filtered_indices(st);
     let mut removed_images = Vec::new();
     for old in removed {
         if old.is_image() {
@@ -1215,8 +1211,8 @@ fn top_btn_rects(w_dip: f32, title_h: f32) -> [RectF; 2] {
     let y = ((title_h - 26.0) * 0.5).round();
     let right_end = w_dip - H_PAD + 4.0;
     [
-        RectF::new(right_end - 54.0, y, 26.0, 26.0), // Pin
-        RectF::new(right_end - 26.0, y, 26.0, 26.0), // Close
+        RectF::new(right_end - 54.0, y, 26.0, 26.0),
+        RectF::new(right_end - 26.0, y, 26.0, 26.0),
     ]
 }
 
@@ -1234,6 +1230,19 @@ fn item_row_height(item: &ClipboardItem, text_row_h: f32) -> f32 {
     if item.is_image() { 66.0 } else { text_row_h }
 }
 
+fn rebuild_filtered_indices(st: &mut ClipboardState) {
+    st.filtered_indices.clear();
+    if st.search_keyword.trim().is_empty() {
+        st.filtered_indices.extend(0..st.items.len());
+    } else {
+        st.filtered_indices.extend(
+            filter_clipboard_items(&st.items, &st.search_keyword)
+                .into_iter()
+                .map(|(orig_i, _)| orig_i),
+        );
+    }
+}
+
 struct SplitMetrics {
     pinned_count: usize,
     pinned_h: f32,
@@ -1241,16 +1250,17 @@ struct SplitMetrics {
     unpinned_total_h: f32,
 }
 
-/// 将过滤后的剪贴板项拆分为“顶部固定置顶区”与“下方可滚动普通区”。
 fn compute_split_metrics(
     vp: RectF,
-    filtered: &[(usize, &ClipboardItem)],
+    items: &[ClipboardItem],
+    filtered_indices: &[usize],
     text_row_h: f32,
 ) -> SplitMetrics {
     let mut pinned_count = 0usize;
     let mut pinned_h = 0.0f32;
     let mut unpinned_total_h = 0.0f32;
-    for (_, it) in filtered {
+    for &orig_i in filtered_indices {
+        let it = &items[orig_i];
         let rh = item_row_height(it, text_row_h);
         if it.is_pinned {
             pinned_count += 1;
@@ -1278,32 +1288,29 @@ fn compute_split_metrics(
 
 fn clamp_scroll(st: &mut ClipboardState) {
     let vp = list_viewport(st);
-    let filtered = filter_clipboard_items(&st.items, &st.search_keyword);
     let text_row_h = st.gpu.content_metrics().clip_text_row_h;
-    let split = compute_split_metrics(vp, &filtered, text_row_h);
+    let split = compute_split_metrics(vp, &st.items, &st.filtered_indices, text_row_h);
     let max_s = (split.unpinned_total_h - split.unpinned_vp.h).max(0.0);
     st.scroll_offset = st.scroll_offset.clamp(0.0, max_s);
 }
 
 fn ensure_selected_visible(st: &mut ClipboardState) {
     let vp = list_viewport(st);
-    let filtered = filter_clipboard_items(&st.items, &st.search_keyword);
-    if filtered.is_empty() {
+    if st.filtered_indices.is_empty() {
         st.scroll_offset = 0.0;
         return;
     }
     let text_row_h = st.gpu.content_metrics().clip_text_row_h;
-    let split = compute_split_metrics(vp, &filtered, text_row_h);
-    let idx = st.selected_visible_idx.min(filtered.len() - 1);
+    let split = compute_split_metrics(vp, &st.items, &st.filtered_indices, text_row_h);
+    let idx = st.selected_visible_idx.min(st.filtered_indices.len() - 1);
     if idx < split.pinned_count {
-        // 选中项位于顶部固定置顶区，无需滚动普通区
         clamp_scroll(st);
         return;
     }
     let mut top = 0.0f32;
     let mut row_h = text_row_h;
-    for (i, (_, it)) in filtered.iter().enumerate().skip(split.pinned_count) {
-        let h = item_row_height(it, text_row_h);
+    for (i, &orig_i) in st.filtered_indices.iter().enumerate().skip(split.pinned_count) {
+        let h = item_row_height(&st.items[orig_i], text_row_h);
         if i == idx {
             row_h = h;
             break;
@@ -1335,15 +1342,13 @@ fn hit_test_clip_row(st: &ClipboardState, mx: f32, my: f32) -> (Option<usize>, O
     if !vp.contains(mx, my) {
         return (None, None);
     }
-    let filtered = filter_clipboard_items(&st.items, &st.search_keyword);
     let text_row_h = st.gpu.content_metrics().clip_text_row_h;
-    let split = compute_split_metrics(vp, &filtered, text_row_h);
+    let split = compute_split_metrics(vp, &st.items, &st.filtered_indices, text_row_h);
 
-    // 优先命中顶部固定置顶区（不随滚动偏移）
     if split.pinned_count > 0 && my < vp.y + split.pinned_h {
         let mut y = vp.y;
-        for (vis_i, (_, it)) in filtered.iter().take(split.pinned_count).enumerate() {
-            let rh = item_row_height(it, text_row_h);
+        for (vis_i, &orig_i) in st.filtered_indices.iter().take(split.pinned_count).enumerate() {
+            let rh = item_row_height(&st.items[orig_i], text_row_h);
             if my >= y && my < y + rh {
                 return (Some(vis_i), hit_test_row_buttons(st.width_dip, y, rh, mx, my));
             }
@@ -1352,13 +1357,12 @@ fn hit_test_clip_row(st: &ClipboardState, mx: f32, my: f32) -> (Option<usize>, O
         return (None, None);
     }
 
-    // 命中下方可滚动普通区
     if !split.unpinned_vp.contains(mx, my) {
         return (None, None);
     }
     let mut y = split.unpinned_vp.y - st.scroll_offset;
-    for (vis_i, (_, it)) in filtered.iter().enumerate().skip(split.pinned_count) {
-        let rh = item_row_height(it, text_row_h);
+    for (vis_i, &orig_i) in st.filtered_indices.iter().enumerate().skip(split.pinned_count) {
+        let rh = item_row_height(&st.items[orig_i], text_row_h);
         if my >= y && my < y + rh {
             return (Some(vis_i), hit_test_row_buttons(st.width_dip, y, rh, mx, my));
         }
@@ -1368,11 +1372,7 @@ fn hit_test_clip_row(st: &ClipboardState, mx: f32, my: f32) -> (Option<usize>, O
 }
 
 fn sync_hover_from_cursor(st: &mut ClipboardState) {
-    let mut pt = POINT::default();
-    if unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(st.hwnd, &mut pt).as_bool() } {
-        let scale = st.dpi as f32 / 96.0;
-        let mx = pt.x as f32 / scale;
-        let my = pt.y as f32 / scale;
+    if let Some((mx, my)) = cursor_client_dip(st.hwnd, st.dpi) {
         let (row, btn) = hit_test_clip_row(st, mx, my);
         st.hovered_visible_idx = row;
         st.hovered_row_btn = btn;
@@ -1409,7 +1409,6 @@ fn draw_clip_row(
         draw_selection_pill(ctx, row_rc, p);
     }
 
-    // 非悬停且已置顶条目右侧留出弱化常驻小图钉位置，避免压字；左侧留出 2 DIP 与 Selection Pill 呼吸间距
     let show_actions = is_hov || pressed_row_btn.is_some();
     let right_reserve = if !show_actions && item.is_pinned { 20.0 } else { 0.0 };
     let content_x = H_PAD + 2.0;
@@ -1458,7 +1457,6 @@ fn draw_clip_row(
         );
     }
 
-    // 右侧操作区：悬停时显示置顶/删除按钮；非悬停时已置顶条目常驻弱化小图钉标识
     if show_actions {
         let del_rc = RectF::new(w - H_PAD - 22.0, y + (rh - 22.0) * 0.5, 22.0, 22.0);
         let pin_rc = RectF::new(del_rc.x - 24.0, del_rc.y, 22.0, 22.0);
@@ -1524,19 +1522,19 @@ fn render_clipboard() {
             st.thumb_cache_epoch = cur_epoch;
         }
 
-        // 单次过滤收集下标并计算分区与缩略图预加载列表，避免二次过滤与整项深拷贝
         let vp = list_viewport(st);
         let text_row_h = st.gpu.content_metrics().clip_text_row_h;
-        let (visible_indices, split, thumb_reqs): (Vec<usize>, SplitMetrics, Vec<(String, PathBuf)>) = {
-            let filtered = filter_clipboard_items(&st.items, &st.search_keyword);
-            let split = compute_split_metrics(vp, &filtered, text_row_h);
+        let (split, thumb_reqs): (SplitMetrics, Vec<(String, PathBuf)>) = {
+            let split = compute_split_metrics(vp, &st.items, &st.filtered_indices, text_row_h);
             let mut reqs: Vec<(String, PathBuf)> = Vec::new();
             let mut pin_y = vp.y;
-            for (_, it) in filtered.iter().take(split.pinned_count) {
+            for &orig_i in st.filtered_indices.iter().take(split.pinned_count) {
+                let it = &st.items[orig_i];
                 let rh = item_row_height(it, text_row_h);
                 if pin_y < vp.y + split.pinned_h
                     && let Some(tp) = it.thumbnail_path.as_deref()
                     && !st.thumb_cache.contains_key(&it.id)
+                    && !st.thumb_failed.contains(&it.id)
                     && let Some(resolved) = st.paths.resolve_clipboard_thumb_path(tp)
                 {
                     reqs.push((it.id.clone(), resolved));
@@ -1545,25 +1543,31 @@ fn render_clipboard() {
             }
 
             let mut scan_y = split.unpinned_vp.y - st.scroll_offset;
-            for (_, it) in filtered.iter().skip(split.pinned_count) {
+            for &orig_i in st.filtered_indices.iter().skip(split.pinned_count) {
+                let it = &st.items[orig_i];
                 let rh = item_row_height(it, text_row_h);
                 if scan_y + rh >= split.unpinned_vp.y
                     && scan_y <= split.unpinned_vp.bottom()
                     && let Some(tp) = it.thumbnail_path.as_deref()
                     && !st.thumb_cache.contains_key(&it.id)
+                    && !st.thumb_failed.contains(&it.id)
                     && let Some(resolved) = st.paths.resolve_clipboard_thumb_path(tp)
                 {
                     reqs.push((it.id.clone(), resolved));
                 }
                 scan_y += rh;
             }
-            let indices = filtered.into_iter().map(|(orig_i, _)| orig_i).collect();
-            (indices, split, reqs)
+            (split, reqs)
         };
         if !thumb_reqs.is_empty() {
             let d2d_ctx = st.gpu.d2d_ctx();
             for (id, bmp) in load_png_batch_as_d2d_bitmaps(&d2d_ctx, &thumb_reqs) {
                 st.thumb_cache.insert(id, bmp);
+            }
+            for (id, _) in &thumb_reqs {
+                if !st.thumb_cache.contains_key(id) {
+                    st.thumb_failed.insert(id.clone());
+                }
             }
         }
 
@@ -1579,12 +1583,12 @@ fn render_clipboard() {
         let gpu = &st.gpu;
         let p = &st.palette;
         let items = &st.items;
+        let visible_indices = &st.filtered_indices;
         let thumb_cache = &st.thumb_cache;
 
         let _ = surf.render(gpu, |ctx| {
             draw_window_shell(ctx, w, h, p, st.is_pinned_window);
 
-            // 顶栏左侧标题与居中搜索框动态留白，极窄宽度放大字号亦不重叠
             let fmt_title = gpu.fmt_title();
             let title_w = (search_rc.x - H_PAD - 4.0).max(48.0);
             draw_text(
@@ -1595,7 +1599,6 @@ fn render_clipboard() {
                 p.text_primary,
             );
 
-            // 顶栏居中 9 字搜索框（左侧细线放大镜图标，占位符与 RichEdit 统一左边距且 IME 组词时自动隐藏）
             let is_search_focused = st.search_focused && st.search.is_focused();
             draw_input_frame(ctx, search_rc, is_search_focused, false, p);
             draw_icon_search(
@@ -1627,7 +1630,6 @@ fn render_clipboard() {
             let caret_col = if p.is_dark { p.accent_text } else { p.brand };
             st.search.draw_d2d(ctx, caret_col);
 
-            // 顶栏右侧固定 & 关闭按钮（仅鼠标悬停标题栏或按下时显示，离开隐藏）
             if st.hovered_titlebar || matches!(st.pressed, Some(ClipPressed::Top(_))) {
                 let top_kinds = [TopBtn::PinWindow, TopBtn::Close];
                 for (&kind, &rc) in top_kinds.iter().zip(top_btns.iter()) {
@@ -1683,7 +1685,6 @@ fn render_clipboard() {
                     ctx.PopAxisAlignedClip();
                 }
             } else {
-                // 1. 顶部固定置顶区（滚动时始终固定在顶部）
                 if split.pinned_count > 0 && split.pinned_h > 0.0 {
                     let pinned_clip = RectF::new(vp.x, vp.y, vp.w, split.pinned_h);
                     unsafe {
@@ -1723,13 +1724,11 @@ fn render_clipboard() {
                     unsafe {
                         ctx.PopAxisAlignedClip();
                     }
-                    // 置顶区下方 1px 分区线（当下方仍有普通项时清晰分隔）
                     if split.pinned_count < visible_indices.len() {
                         draw_hairline_separator(ctx, vp.y + split.pinned_h - 0.5, w, p);
                     }
                 }
 
-                // 2. 下方可滚动普通区
                 if split.unpinned_vp.h > 0.0 && split.pinned_count < visible_indices.len() {
                     unsafe {
                         ctx.PushAxisAlignedClip(
@@ -1804,6 +1803,7 @@ fn sync_search_text_after_input() {
             }
             if st.search_keyword != safe {
                 st.search_keyword = safe;
+                rebuild_filtered_indices(st);
                 st.selected_visible_idx = 0;
                 st.scroll_offset = 0.0;
             }
@@ -1812,24 +1812,9 @@ fn sync_search_text_after_input() {
 }
 
 fn ensure_class_registered() {
-    CLIP_REG.with(|flag| {
-        if *flag.borrow() {
-            return;
-        }
+    CLIP_REG.call_once(|| {
         register_window_class(CLIP_CLASS, Some(clip_wnd_proc), true);
-        *flag.borrow_mut() = true;
     });
-}
-
-fn is_external_valid_window(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-        return false;
-    }
-    let mut pid = 0u32;
-    unsafe {
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
-    pid != 0 && pid != std::process::id()
 }
 
 unsafe extern "system" fn clip_wnd_proc(
@@ -1846,10 +1831,25 @@ unsafe extern "system" fn clip_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_ACTIVATE => {
-            // 固定模式或外部切换回剪贴板窗时，即时捕获上一个有效外部目标窗口，防止粘贴回旧死窗
-            if (wparam.0 & 0xFFFF) != WA_INACTIVE as usize && lparam.0 != 0 {
+            if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize {
+                if is_deactivated_to_external(lparam) {
+                    let should_hide = CLIP_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| {
+                                g.as_ref().map(|st| {
+                                    st.is_visible && !st.is_pinned_window && !st.no_activate_mode
+                                })
+                            })
+                            .unwrap_or(false)
+                    });
+                    if should_hide {
+                        hide_clipboard_window();
+                    }
+                }
+            } else if lparam.0 != 0 {
                 let prev = HWND(lparam.0 as *mut c_void);
-                if is_external_valid_window(prev) {
+                if is_external_process_window(prev) {
                     CLIP_STATE.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(st) = guard.as_mut()
@@ -1944,75 +1944,104 @@ unsafe extern "system" fn clip_wnd_proc(
             LRESULT(0)
         }
         WM_APP_NEW_CLIP_ITEM => {
-            let new_items: Vec<ClipboardItem> = PENDING_NEW_ITEMS
-                .lock()
-                .map(|mut q| q.drain(..).collect())
-                .unwrap_or_default();
-            let need_draw = CLIP_STATE.with(|cell| {
+            // 先借用 CLIP_STATE 再排空队列；借用忙时重投递，防止丢图或遗漏复位 image_extracting
+            let res: Option<bool> = CLIP_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return false;
+                    return None;
                 };
                 let Some(st) = guard.as_mut() else {
-                    return false;
+                    return Some(false);
                 };
+                let new_items: Vec<ClipboardItem> = PENDING_NEW_ITEMS
+                    .lock()
+                    .map(|mut q| q.drain(..).collect())
+                    .unwrap_or_default();
                 st.image_extracting = false;
                 for it in new_items {
                     ingest_clipboard_item(st, it);
                 }
-                st.is_visible
+                Some(st.is_visible)
             });
-            if need_draw {
-                render_clipboard();
+            match res {
+                Some(true) => render_clipboard(),
+                Some(false) => {}
+                None => unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_NEW_CLIP_ITEM, WPARAM(0), LPARAM(0));
+                },
             }
             LRESULT(0)
         }
         WM_APP_CLEANUP_REMOVE_IDS => {
-            let ids: std::collections::HashSet<String> = PENDING_CLEANUP_IDS
-                .lock()
-                .map(|mut q| q.drain(..).collect())
-                .unwrap_or_default();
-            if !ids.is_empty() {
-                let post = CLIP_STATE.with(|cell| {
-                    let Ok(mut guard) = cell.try_borrow_mut() else {
-                        return None;
-                    };
-                    let st = guard.as_mut()?;
-                    if st.storage.has_read_fault() {
-                        return None;
-                    }
-                    let mut removed_images = Vec::new();
-                    let mut next_items = Vec::with_capacity(st.items.len());
-                    for it in st.items.drain(..) {
-                        if ids.contains(&it.id) {
-                            st.thumb_cache.remove(&it.id);
-                            if it.is_image() {
-                                removed_images.push(it);
-                            }
-                        } else {
-                            next_items.push(it);
+            enum CleanupOutcome {
+                RetryLater,
+                NoChange,
+                Removed {
+                    storage: Arc<DebouncedJsonLinesStorage<ClipboardItem>>,
+                    paths: AppPaths,
+                    removed_images: Vec<ClipboardItem>,
+                    need_draw: bool,
+                },
+            }
+            let outcome = CLIP_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return CleanupOutcome::RetryLater;
+                };
+                let Some(st) = guard.as_mut() else {
+                    return CleanupOutcome::NoChange;
+                };
+                let ids: HashSet<String> = PENDING_CLEANUP_IDS
+                    .lock()
+                    .map(|mut q| q.drain(..).collect())
+                    .unwrap_or_default();
+                if ids.is_empty() || st.storage.has_read_fault() {
+                    return CleanupOutcome::NoChange;
+                }
+                let prev_len = st.items.len();
+                let mut removed_images = Vec::new();
+                let mut next_items = Vec::with_capacity(prev_len);
+                for it in st.items.drain(..) {
+                    if ids.contains(&it.id) {
+                        st.thumb_cache.remove(&it.id);
+                        st.thumb_failed.remove(&it.id);
+                        if it.is_image() {
+                            removed_images.push(it);
                         }
+                    } else {
+                        next_items.push(it);
                     }
-                    let changed = !removed_images.is_empty();
-                    st.items = next_items;
-                    if changed {
-                        st.storage.queue_save(st.items.clone(), CLIP_DEBOUNCE_MS);
-                        clamp_scroll(st);
-                        let vis_len = filter_clipboard_items(&st.items, &st.search_keyword).len();
-                        st.selected_visible_idx = if vis_len == 0 {
-                            0
-                        } else {
-                            st.selected_visible_idx.min(vis_len - 1)
-                        };
-                        return Some((
-                            Arc::clone(&st.storage),
-                            st.paths.clone(),
-                            removed_images,
-                            st.is_visible,
-                        ));
-                    }
-                    None
-                });
-                if let Some((storage, paths, removed_images, need_draw)) = post {
+                }
+                let changed = next_items.len() != prev_len;
+                st.items = next_items;
+                if changed {
+                    rebuild_filtered_indices(st);
+                    st.storage.queue_save(st.items.clone(), CLIP_DEBOUNCE_MS);
+                    clamp_scroll(st);
+                    let vis_len = st.filtered_indices.len();
+                    st.selected_visible_idx = if vis_len == 0 {
+                        0
+                    } else {
+                        st.selected_visible_idx.min(vis_len - 1)
+                    };
+                    return CleanupOutcome::Removed {
+                        storage: Arc::clone(&st.storage),
+                        paths: st.paths.clone(),
+                        removed_images,
+                        need_draw: st.is_visible,
+                    };
+                }
+                CleanupOutcome::NoChange
+            });
+            match outcome {
+                CleanupOutcome::RetryLater => unsafe {
+                    let _ =
+                        PostMessageW(Some(hwnd), WM_APP_CLEANUP_REMOVE_IDS, WPARAM(0), LPARAM(0));
+                },
+                CleanupOutcome::Removed {
+                    storage,
+                    paths,
+                    removed_images,
+                    need_draw,
+                } => {
                     schedule_image_files_delete_after_flush(
                         storage,
                         paths,
@@ -2023,13 +2052,13 @@ unsafe extern "system" fn clip_wnd_proc(
                         render_clipboard();
                     }
                 }
+                CleanupOutcome::NoChange => {}
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_TAB.0 {
-                // 按 Tab 在“顶部搜索框”与“下方列表项”之间切换焦点，同步启停光标定时器
                 let now_search_focused = CLIP_STATE.with(|cell| {
                     let Ok(mut guard) = cell.try_borrow_mut() else {
                         return None;
@@ -2038,7 +2067,7 @@ unsafe extern "system" fn clip_wnd_proc(
                     if st.search_focused {
                         st.search_focused = false;
                         st.search.set_focus(false);
-                        let vis_len = filter_clipboard_items(&st.items, &st.search_keyword).len();
+                        let vis_len = st.filtered_indices.len();
                         if vis_len > 0 && st.selected_visible_idx >= vis_len {
                             st.selected_visible_idx = 0;
                         }
@@ -2128,11 +2157,7 @@ unsafe extern "system" fn clip_wnd_proc(
                 sync_search_text_after_input();
             }
             render_clipboard();
-            if msg == WM_IME_SETCONTEXT {
-                let stripped = LPARAM(lparam.0 & !(0x8000_0000_u32 as isize));
-                return unsafe { DefWindowProcW(hwnd, msg, wparam, stripped) };
-            }
-            res.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+            finish_ime_message(hwnd, msg, wparam, lparam, res)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
@@ -2152,6 +2177,7 @@ unsafe extern "system" fn clip_wnd_proc(
             track_mouse_leave(hwnd);
             let mut resize_plan: Option<(i32, i32)> = None;
             let mut cursor_resize = false;
+            let mut over_search = false;
             let mut need_draw = false;
 
             CLIP_STATE.with(|cell| {
@@ -2184,18 +2210,18 @@ unsafe extern "system" fn clip_wnd_proc(
                     return;
                 }
 
-                let mx_px = (lparam.0 & 0xFFFF) as i16 as i32;
-                let my_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if st.pressed.is_none()
-                    && (st.search.has_capture() || st.search.update_cursor_at(mx_px, my_px))
-                {
+                let (mx_px, my_px) = lparam_point_px(lparam);
+                over_search = st.pressed.is_none()
+                    && (st.search.has_capture() || st.search.update_cursor_at(mx_px, my_px));
+                if over_search {
                     let clamped = st.search.clamp_client_lparam(lparam);
                     let _ = st.search.handle_window_message(msg, wparam, clamped);
                 }
 
                 let mx = mx_px as f32 / scale;
                 let my = my_px as f32 / scale;
-                cursor_resize = st.pressed.is_none()
+                cursor_resize = !over_search
+                    && st.pressed.is_none()
                     && RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0)
                         .contains(mx, my);
 
@@ -2216,7 +2242,6 @@ unsafe extern "system" fn clip_wnd_proc(
                 };
 
                 let (new_row, new_row_btn) = hit_test_clip_row(st, mx, my);
-                // 单轨高亮：鼠标悬停切行时同步选中下标，消除键盘蓝条与悬停灰条双重割裂
                 let sel_changed = if let Some(vis_i) = new_row {
                     let changed = st.selected_visible_idx != vis_i;
                     st.selected_visible_idx = vis_i;
@@ -2257,6 +2282,11 @@ unsafe extern "system" fn clip_wnd_proc(
                     let cur = LoadCursorW(None, IDC_SIZENWSE).unwrap_or_default();
                     SetCursor(Some(cur));
                 }
+            } else if !over_search {
+                unsafe {
+                    let cur = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+                    SetCursor(Some(cur));
+                }
             }
             if need_draw {
                 render_clipboard();
@@ -2294,9 +2324,7 @@ unsafe extern "system" fn clip_wnd_proc(
                     return ClickAct::None;
                 };
                 let m = st.gpu.content_metrics();
-                let scale = st.dpi as f32 / 96.0;
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
 
                 if search_frame_rect(st.width_dip, m).contains(mx, my) {
                     st.search_focused = true;
@@ -2322,13 +2350,14 @@ unsafe extern "system" fn clip_wnd_proc(
                     return ClickAct::StartResize;
                 }
 
-                // 基于当前点击坐标实时命中列表行与悬浮按钮，按 item.id 绑定防止异步更新错位
                 let (hit_row, hit_btn) = hit_test_clip_row(st, mx, my);
                 if let Some(vis_i) = hit_row {
                     if let Some(btn) = hit_btn {
-                        let item_id = filter_clipboard_items(&st.items, &st.search_keyword)
+                        let item_id = st
+                            .filtered_indices
                             .get(vis_i)
-                            .map(|(_, it)| it.id.clone());
+                            .and_then(|&orig_i| st.items.get(orig_i))
+                            .map(|it| it.id.clone());
                         if let Some(id) = item_id {
                             st.hovered_visible_idx = Some(vis_i);
                             st.hovered_row_btn = Some(btn);
@@ -2395,9 +2424,7 @@ unsafe extern "system" fn clip_wnd_proc(
                 };
                 if let Some(pressed) = st.pressed.take() {
                     let m = st.gpu.content_metrics();
-                    let scale = st.dpi as f32 / 96.0;
-                    let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                    let (mx, my) = lparam_point_dip(lparam, st.dpi);
                     let act = match pressed {
                         ClipPressed::Top(kind) => {
                             let top_btns = top_btn_rects(st.width_dip, m.title_bar_h);
@@ -2419,33 +2446,39 @@ unsafe extern "system" fn clip_wnd_proc(
                             let matched = if let (Some(vis_i), Some(hit_b)) = (hr, hb)
                                 && hit_b == btn
                             {
-                                let filtered = filter_clipboard_items(&st.items, &st.search_keyword);
-                                filtered
+                                st.filtered_indices
                                     .get(vis_i)
+                                    .and_then(|&orig_i| st.items.get(orig_i).map(|it| (orig_i, it)))
                                     .filter(|(_, it)| it.id == pressed_id)
-                                    .map(|&(orig_i, it)| (orig_i, it.id.clone(), it.content.clone()))
+                                    .map(|(orig_i, it)| (orig_i, it.id.clone(), it.content.clone()))
                             } else {
                                 None
                             };
                             if let Some((orig_i, id, content_opt)) = matched {
                                 match btn {
                                     RowBtn::Pin => {
-                                        let now = now_iso8601_local();
-                                        if toggle_pin_item(&mut st.items, &id, &now).is_ok() {
-                                            st.storage
-                                                .queue_save(st.items.clone(), CLIP_DEBOUNCE_MS);
-                                            clamp_scroll(st);
+                                        if st.storage.has_read_fault() {
+                                            UpAct::FaultReadonly
+                                        } else {
+                                            let now = now_iso8601_local();
+                                            if toggle_pin_item(&mut st.items, &id, &now).is_ok() {
+                                                rebuild_filtered_indices(st);
+                                                st.storage
+                                                    .queue_save(st.items.clone(), CLIP_DEBOUNCE_MS);
+                                                clamp_scroll(st);
+                                            }
+                                            let (nr, nb) = hit_test_clip_row(st, mx, my);
+                                            st.hovered_visible_idx = nr;
+                                            st.hovered_row_btn = nb;
+                                            UpAct::Redraw
                                         }
-                                        let (nr, nb) = hit_test_clip_row(st, mx, my);
-                                        st.hovered_visible_idx = nr;
-                                        st.hovered_row_btn = nb;
-                                        UpAct::Redraw
                                     }
                                     RowBtn::Delete => {
                                         if st.storage.has_read_fault() {
                                             UpAct::FaultReadonly
                                         } else {
                                             let removed = st.items.remove(orig_i);
+                                            rebuild_filtered_indices(st);
                                             let mut del_img = None;
                                             if removed.is_image() {
                                                 st.paste_guard
@@ -2453,6 +2486,7 @@ unsafe extern "system" fn clip_wnd_proc(
                                                         removed.image_hash.as_deref(),
                                                     );
                                                 st.thumb_cache.remove(&removed.id);
+                                                st.thumb_failed.remove(&removed.id);
                                                 del_img = Some(Box::new(removed));
                                             } else {
                                                 st.paste_guard.clear_last_captured_if_matches(
@@ -2462,11 +2496,7 @@ unsafe extern "system" fn clip_wnd_proc(
                                             st.storage
                                                 .queue_save(st.items.clone(), CLIP_DEBOUNCE_MS);
                                             clamp_scroll(st);
-                                            let vis_len = filter_clipboard_items(
-                                                &st.items,
-                                                &st.search_keyword,
-                                            )
-                                            .len();
+                                            let vis_len = st.filtered_indices.len();
                                             if vis_len == 0 {
                                                 st.selected_visible_idx = 0;
                                             } else if st.selected_visible_idx >= vis_len {
@@ -2524,6 +2554,8 @@ unsafe extern "system" fn clip_wnd_proc(
                     render_clipboard();
                 }
                 UpAct::FaultReadonly => {
+                    beep_warning();
+                    record_step("Clipboard", "只读保护态拦截剪贴板置顶或删除");
                     render_clipboard();
                     notify_storage_fault("clipboard.jsonl");
                 }
@@ -2568,12 +2600,10 @@ unsafe extern "system" fn clip_wnd_proc(
                     .and_then(|g| g.as_ref().map(|st| (st.width_dip, st.height_dip)))
             });
             if let Some((w_dip, h_dip)) = cur_size
-                && let Some((new_dpi, _, _)) =
-                    apply_wm_dpichanged(hwnd, wparam, lparam, Some((w_dip, h_dip)))
+                && let Some((new_dpi, pw, ph)) =
+                    apply_wm_dpichanged(hwnd, wparam, lparam, w_dip, h_dip)
             {
                 let s = new_dpi as f32 / 96.0;
-                let pw = (w_dip * s).round().max(1.0) as u32;
-                let ph = (h_dip * s).round().max(1.0) as u32;
                 CLIP_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(st) = guard.as_mut()

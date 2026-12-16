@@ -1,25 +1,22 @@
-//! 待办主窗口（常驻可隐，`280×364`，`Progman` 驻留、`Win+D` 四重免疫、置顶穿透强联动、拖拽排序避让）。
-
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Instant;
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
-use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowRect, IDC_ARROW, IDC_SIZENWSE,
-    KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterWindowMessageW, SC_MINIMIZE,
-    SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SetCursor, SetTimer, SetWindowPos, ShowWindow, WINDOWPOS, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SHOWWINDOW, WM_SIZE,
-    WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetWindowRect, IDC_ARROW, IDC_SIZENWSE, KillTimer,
+    LoadCursorW, MA_NOACTIVATE, PostMessageW, SC_MINIMIZE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetTimer,
+    SetWindowPos, ShowWindow, WINDOWPOS, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
+    WM_TIMER, WM_WINDOWPOSCHANGING, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -35,10 +32,10 @@ use crate::domain::window_layout::{
 };
 use crate::platform::theme_sys::ThemePalette;
 use crate::platform::win_layer::{
-    bind_owner_to_progman, ensure_window_above_desktop, enum_monitor_work_areas_dip,
-    force_set_foreground_window, is_cursor_in_header_band, is_window_uncovered, now_epoch_secs,
-    now_iso8601_local, primary_dpi_scale, primary_work_area_dip, record_step,
-    sync_todo_layer_outside_borrow, virtual_screen_dip,
+    ensure_window_above_desktop, ensure_window_above_desktop_if_covered,
+    enum_monitor_work_areas_dip, force_set_foreground_window, is_cursor_in_header_band,
+    is_window_uncovered, now_epoch_secs, now_iso8601_local, primary_dpi_scale,
+    primary_work_area_dip, record_step, sync_todo_layer_outside_borrow, virtual_screen_dip,
 };
 use crate::storage::jsonl::{DebouncedJsonLinesStorage, JsonLinesStorage};
 use crate::ui::backdrop::apply_window_backdrop;
@@ -54,14 +51,16 @@ use crate::ui::widgets::{
     draw_todo_check_circle, draw_window_shell,
 };
 use crate::ui::windows::todo_edit::{
-    active_todo_edit_hwnd, close_todo_edit_dialog, is_todo_edit_open, open_todo_edit_dialog,
-    should_block_owner_input, update_todo_edit_theme,
+    active_todo_edit_hwnd, commit_and_close_todo_edit_dialog, is_todo_edit_open,
+    open_todo_edit_dialog, should_block_owner_input, update_todo_edit_theme,
 };
-use crate::ui::windows::todo_history::{refresh_todo_history_if_open, show_todo_history_window};
+use crate::ui::windows::todo_history::{
+    refresh_todo_history_if_open, show_todo_history_window, update_todo_history_theme,
+};
 use crate::ui::windows::window_shell::{
-    ResizeSession, apply_wm_dpichanged, begin_caption_drag_and_clamp, notify_storage_fault,
-    paint_window, register_window_class, release_window_capture, set_window_capture,
-    sync_window_dpi_size, track_mouse_leave,
+    ResizeSession, apply_wm_dpichanged, beep_warning, begin_caption_drag_and_clamp,
+    cursor_client_dip, lparam_point_dip, notify_storage_fault, paint_window, register_window_class,
+    release_window_capture, set_window_capture, sync_window_dpi_size, track_mouse_leave,
 };
 
 const TODO_CLASS: PCWSTR = w!("WinKit_TodoMainWindow_v3");
@@ -74,15 +73,15 @@ const TIMER_ANIM: usize = 101;
 const TIMER_PASSTHROUGH: usize = 102;
 const TIMER_ZORDER_DELAY: usize = 103;
 const TIMER_DRAG_SCROLL: usize = 104;
+const TIMER_WIND_RECHECK: usize = 105;
 
 const WM_APP_ENSURE_ZORDER: u32 = WM_APP + 11;
 
-// 全局零锁原子状态：保证 WndProc 默认分支 100% 零 RefCell 借用且根治 Win+D 复活隐藏幽灵窗
+// 供 WndProc 零 RefCell 借用拦截 Win+D 最小化/隐藏，并区分主动隐藏防复活
 static IS_EXPLICITLY_HIDING: AtomicBool = AtomicBool::new(false);
 static IS_VISIBLE_ATOM: AtomicBool = AtomicBool::new(false);
 static IS_PINNED_ATOM: AtomicBool = AtomicBool::new(false);
 static PREFERENCES_OPEN_ATOM: AtomicBool = AtomicBool::new(false);
-static WM_TASKBAR_CREATED_ATOM: AtomicU32 = AtomicU32::new(0);
 static TODO_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,23 +99,19 @@ enum TodoPressed {
     Delete(usize),
 }
 
-/// 供偏好设置打开期间暂停穿透自动切换。
 pub fn set_preferences_window_open(open: bool) {
     PREFERENCES_OPEN_ATOM.store(open, Ordering::Relaxed);
     if open {
-        close_todo_edit_dialog();
+        commit_and_close_todo_edit_dialog();
     }
 }
 
-/// 获取待办主窗口句柄。
 pub fn todo_main_hwnd() -> HWND {
     HWND(TODO_HWND_RAW.load(Ordering::Relaxed) as *mut c_void)
 }
 
-/// 待办模块与宿主应用的协调回调（静音保存窗口几何 / 触发托盘恢复等）。
 pub struct TodoHostCallbacks {
     pub on_save_settings_silent: Rc<dyn Fn(AppSettings)>,
-    pub on_taskbar_recreated: Rc<dyn Fn()>,
 }
 
 struct DragOrderState {
@@ -167,12 +162,12 @@ struct TodoMainState {
     resize: ResizeSession,
 }
 
+static TODO_REG: Once = Once::new();
+
 thread_local! {
     static TODO_STATE: RefCell<Option<TodoMainState>> = const { RefCell::new(None) };
-    static TODO_REG: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// 创建并初始化常驻待办主窗口（默认立即显示并挂载 `Progman`）。
 pub fn init_todo_main_window(
     gpu: Rc<SharedGpu>,
     settings: AppSettings,
@@ -182,9 +177,6 @@ pub fn init_todo_main_window(
     callbacks: TodoHostCallbacks,
 ) -> HWND {
     ensure_class_registered();
-
-    let taskbar_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    WM_TASKBAR_CREATED_ATOM.store(taskbar_msg, Ordering::Relaxed);
 
     let layer = LayerState::from_persisted(settings.todo_is_pinned, settings.todo_is_pass_through);
     IS_PINNED_ATOM.store(layer.is_pinned(), Ordering::Relaxed);
@@ -209,7 +201,6 @@ pub fn init_todo_main_window(
         _ => default_todo_bounds(primary),
     };
 
-    // 虚拟桌面原点坐标统一按主屏 DPI 缩放比还原，消除异构多屏重启漂移
     let p_scale = primary_dpi_scale();
     let init_dpi = (p_scale * 96.0).round().max(96.0) as u32;
     let x_px = (saved_bounds.left * p_scale).round() as i32;
@@ -309,7 +300,40 @@ pub fn init_todo_main_window(
     hwnd
 }
 
-/// 切换待办主窗口显隐（含物理遮挡探测，供全局快捷键与托盘双击共用）。
+pub fn notify_desktop_foreground_or_win_d(from_win_d_key: bool) {
+    if !IS_VISIBLE_ATOM.load(Ordering::Acquire)
+        || IS_EXPLICITLY_HIDING.load(Ordering::Acquire)
+        || IS_PINNED_ATOM.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let hwnd = todo_main_hwnd();
+    if hwnd.0.is_null() {
+        return;
+    }
+    let _ = ensure_window_above_desktop_if_covered(hwnd, false);
+    unsafe {
+        let _ = SetTimer(Some(hwnd), TIMER_ZORDER_DELAY, 35, None);
+        if from_win_d_key {
+            let _ = SetTimer(Some(hwnd), TIMER_WIND_RECHECK, 110, None);
+        }
+    }
+}
+
+pub fn notify_taskbar_recreated() {
+    if !IS_VISIBLE_ATOM.load(Ordering::Acquire) || IS_EXPLICITLY_HIDING.load(Ordering::Acquire) {
+        return;
+    }
+    let hwnd = todo_main_hwnd();
+    if hwnd.0.is_null() {
+        return;
+    }
+    let _ = ensure_window_above_desktop_if_covered(hwnd, IS_PINNED_ATOM.load(Ordering::Relaxed));
+    unsafe {
+        let _ = SetTimer(Some(hwnd), TIMER_ZORDER_DELAY, 35, None);
+    }
+}
+
 pub fn toggle_todo_visibility() {
     let snapshot = TODO_STATE.with(|cell| {
         cell.try_borrow()
@@ -333,9 +357,8 @@ pub fn toggle_todo_visibility() {
     }
 }
 
-/// 隐藏待办主窗口并立即释放 DXGI 交换链与全部活动定时器。
 pub fn hide_todo_main_outside_borrow() {
-    close_todo_edit_dialog();
+    commit_and_close_todo_edit_dialog();
     let info = TODO_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(st) = guard.as_mut()
@@ -362,12 +385,12 @@ pub fn hide_todo_main_outside_borrow() {
         let _ = KillTimer(Some(hwnd), TIMER_PASSTHROUGH);
         let _ = KillTimer(Some(hwnd), TIMER_ANIM);
         let _ = KillTimer(Some(hwnd), TIMER_ZORDER_DELAY);
+        let _ = KillTimer(Some(hwnd), TIMER_WIND_RECHECK);
         let _ = KillTimer(Some(hwnd), TIMER_DRAG_SCROLL);
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     IS_EXPLICITLY_HIDING.store(false, Ordering::Release);
 
-    // 隐藏态立刻释放交换链，压低后台常驻内存
     TODO_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(st) = guard.as_mut()
@@ -380,7 +403,6 @@ pub fn hide_todo_main_outside_borrow() {
     });
 }
 
-/// 显示并激活（可选）待办主窗口。
 pub fn show_todo_main_outside_borrow(activate: bool) {
     let info = TODO_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -417,7 +439,6 @@ pub fn show_todo_main_outside_borrow(activate: bool) {
     }
 }
 
-/// 仅刷新待办主窗及其附属窗主题色板与内容字号（用于实时预览与系统配色变更，不触动图层或穿透态）。
 pub fn update_todo_theme(palette: ThemePalette) {
     let info = TODO_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
@@ -437,15 +458,18 @@ pub fn update_todo_theme(palette: ThemePalette) {
         }
     }
     update_todo_edit_theme(palette);
-    refresh_todo_history_if_open(Some(palette));
+    update_todo_history_theme(palette);
 }
 
-/// 刷新主题色板与偏好设置（展开/折叠、字体大小、穿透置顶、保留天数等）。
 pub fn apply_todo_settings(settings: AppSettings, palette: ThemePalette) {
+    let retention_days = settings.recycle_bin_retention_days;
+    let mut retention_changed = false;
     let info = TODO_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(st) = guard.as_mut()
         {
+            retention_changed =
+                settings.recycle_bin_retention_days != st.settings.recycle_bin_retention_days;
             let new_layer =
                 LayerState::from_persisted(settings.todo_is_pinned, settings.todo_is_pass_through);
             let layer_changed = new_layer != st.layer;
@@ -486,10 +510,13 @@ pub fn apply_todo_settings(settings: AppSettings, palette: ThemePalette) {
         }
     }
     update_todo_edit_theme(palette);
-    refresh_todo_history_if_open(Some(palette));
+    if retention_changed {
+        refresh_todo_history_if_open(Some(palette), Some(retention_days));
+    } else {
+        update_todo_history_theme(palette);
+    }
 }
 
-/// 重置待办窗口至默认 `280×364` 主屏右上角内缩 `20px` 并立即显示激活。
 pub fn reset_todo_to_default_bounds() {
     let primary = primary_work_area_dip();
     let def = default_todo_bounds(primary);
@@ -536,7 +563,57 @@ pub fn reset_todo_to_default_bounds() {
     }
 }
 
-/// 打开待办历史（回收站）窗口，点击还原后回调插入未完成区末尾并立即 `Flush()`。
+fn ensure_todo_bounds_visible_after_display_change(hwnd: HWND) {
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc).is_err() } {
+        return;
+    }
+    let monitors = enum_monitor_work_areas_dip();
+    if monitors.is_empty() {
+        return;
+    }
+    let vscreen = virtual_screen_dip(&monitors);
+    let p_scale = primary_dpi_scale();
+    let cur_bounds = RectDip::new(
+        f64::from(rc.left) / p_scale,
+        f64::from(rc.top) / p_scale,
+        f64::from((rc.right - rc.left).max(1)) / p_scale,
+        f64::from((rc.bottom - rc.top).max(1)) / p_scale,
+    );
+    if is_window_bounds_visible(cur_bounds, vscreen, &monitors) {
+        return;
+    }
+    let primary = primary_work_area_dip();
+    let def = default_todo_bounds(primary);
+    let primary_dpi = (p_scale * 96.0).round().max(96.0) as u32;
+    let x = (def.left * p_scale).round() as i32;
+    let y = (def.top * p_scale).round() as i32;
+    let w = (def.width * p_scale).round().max(1.0) as i32;
+    let h = (def.height * p_scale).round().max(1.0) as i32;
+    let need_draw = TODO_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(st) = guard.as_mut()
+        {
+            st.dpi = primary_dpi;
+            st.width_dip = def.width as f32;
+            st.height_dip = def.height as f32;
+            st.row_heights_dirty = true;
+            if let Some(surf) = st.surface.as_mut() {
+                let _ = surf.ensure_sized(&st.gpu, w as u32, h as u32, primary_dpi, RADIUS_WINDOW);
+            }
+            return st.is_visible;
+        }
+        false
+    });
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if need_draw {
+        render_todo();
+    }
+    record_step("Todo", "显示器拓扑变化后窗口越界，已自动拉回主屏可见区");
+}
+
 pub fn open_todo_history() {
     let init_data = TODO_STATE.with(|cell| {
         cell.try_borrow().ok().and_then(|g| {
@@ -611,7 +688,6 @@ fn restore_item_from_recycle_bin(rec: RecycleBinItem) -> bool {
         Prep::Unavailable => false,
         Prep::Inserted(store, items_snap, should_render) => {
             if store.save_sync(&items_snap).is_err() {
-                // 目标写盘失败时回滚内存插入，确保回收站原条目不被删除
                 TODO_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(st) = guard.as_mut()
@@ -633,7 +709,6 @@ fn restore_item_from_recycle_bin(rec: RecycleBinItem) -> bool {
     }
 }
 
-/// 退出前强制同步落盘挂起的防抖保存队列。
 pub fn flush_todo_storage() {
     TODO_STATE.with(|cell| {
         if let Ok(guard) = cell.try_borrow()
@@ -644,7 +719,6 @@ pub fn flush_todo_storage() {
     });
 }
 
-/// 左侧状态圆环悬停/点击方框矩形（`22×22`，与右侧删除按钮同尺寸，中心对齐圆环）。
 fn todo_bullet_btn_rect(ry: f32, rh: f32) -> RectF {
     let cx = H_PAD + 5.0;
     let cy = ry + rh * 0.5;
@@ -659,7 +733,6 @@ fn persist_layer_and_bounds_silent() {
         let st = guard.as_mut()?;
         let mut rc = RECT::default();
         if unsafe { GetWindowRect(st.hwnd, &mut rc).is_ok() } {
-            // 虚拟桌面坐标统一使用主屏 DPI 缩放比保存，与启动恢复完全对称
             let p_scale = primary_dpi_scale();
             st.settings.todo_window_left = Some(f64::from(rc.left) / p_scale);
             st.settings.todo_window_top = Some(f64::from(rc.top) / p_scale);
@@ -691,10 +764,10 @@ fn top_button_rects(w_dip: f32, title_h: f32) -> [RectF; 4] {
     let y = ((title_h - btn_sz) * 0.5).round();
     let right_end = w_dip - H_PAD + 4.0;
     [
-        RectF::new(right_end - btn_sz * 4.0 - gap * 3.0, y, btn_sz, btn_sz), // +
-        RectF::new(right_end - btn_sz * 3.0 - gap * 2.0, y, btn_sz, btn_sz), // Pin
-        RectF::new(right_end - btn_sz * 2.0 - gap, y, btn_sz, btn_sz),       // PassThrough
-        RectF::new(right_end - btn_sz, y, btn_sz, btn_sz),                   // Close
+        RectF::new(right_end - btn_sz * 4.0 - gap * 3.0, y, btn_sz, btn_sz),
+        RectF::new(right_end - btn_sz * 3.0 - gap * 2.0, y, btn_sz, btn_sz),
+        RectF::new(right_end - btn_sz * 2.0 - gap, y, btn_sz, btn_sz),
+        RectF::new(right_end - btn_sz, y, btn_sz, btn_sz),
     ]
 }
 
@@ -709,7 +782,7 @@ fn ensure_row_heights(st: &mut TodoMainState) {
     let max_h = if st.settings.todo_expanded_display {
         (15.0 * lh).max(480.0)
     } else {
-        3.0 * lh // 折叠态最多 3 行
+        3.0 * lh
     };
     st.cached_row_heights.clear();
     st.cached_row_heights.reserve(st.items.len());
@@ -766,11 +839,7 @@ fn snap_row_highlight(st: &mut TodoMainState, row_idx: usize) {
 }
 
 fn sync_hover_from_cursor(st: &mut TodoMainState) {
-    let mut pt = POINT::default();
-    if unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(st.hwnd, &mut pt).as_bool() } {
-        let scale = st.dpi as f32 / 96.0;
-        let mx = pt.x as f32 / scale;
-        let my = pt.y as f32 / scale;
+    if let Some((mx, my)) = cursor_client_dip(st.hwnd, st.dpi) {
         let (row, bullet, del) = hit_test_todo_row(st, mx, my);
         st.hovered_row = row;
         st.hovered_bullet_btn = bullet;
@@ -835,7 +904,6 @@ fn try_capture_discrete_press(
     DiscretePressHit::Miss
 }
 
-/// 标记悬停弹簧动画需要运行，返回 `true` 时由调用方在借用外启动 `TIMER_ANIM`。
 fn mark_anim_timer_needed(st: &mut TodoMainState) -> bool {
     if !st.anim_running && (st.highlight_y.is_moving() || st.highlight_h.is_moving()) {
         st.anim_running = true;
@@ -846,7 +914,6 @@ fn mark_anim_timer_needed(st: &mut TodoMainState) -> bool {
     }
 }
 
-/// 同步重算拖拽浮层位置与同分区目标插槽（同时供 `WM_MOUSEMOVE` 与 `TIMER_DRAG_SCROLL` 滚屏调用）。
 fn recompute_drag_target(st: &mut TodoMainState) {
     let vp = list_viewport(st);
     let max_s = max_scroll_offset(st);
@@ -924,7 +991,6 @@ fn render_todo() {
         let _ = surf.render(gpu, |ctx| {
             draw_window_shell(ctx, w, h, p, st.layer.is_pinned());
 
-            // 顶栏标题
             let fmt_title = gpu.fmt_title();
             draw_text(
                 ctx,
@@ -934,7 +1000,6 @@ fn render_todo() {
                 p.text_primary,
             );
 
-            // 顶栏 4 枚矢量图标按钮
             if show_top_btns {
                 let kinds = [
                     TodoTopBtn::Add,
@@ -986,7 +1051,6 @@ fn render_todo() {
                 }
             }
 
-            // 列表区域
             unsafe {
                 ctx.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
@@ -1002,7 +1066,6 @@ fn render_todo() {
                     p,
                 );
             } else {
-                // 单轨高亮背板（仅悬停有效行且非拖拽时显示）
                 if st.hovered_row.is_some() && st.drag.as_ref().is_none_or(|d| !d.drag_active) {
                     let hl_rc = RectF::new(
                         H_PAD - 6.0,
@@ -1018,7 +1081,6 @@ fn render_todo() {
 
                 for (i, item) in st.items.iter().enumerate() {
                     let rh = heights[i];
-                    // 拖拽态中被拖项最后顶层绘制，其余项根据目标槽位执行视觉避让偏移
                     if let Some(d) = active_drag
                         && d.from_idx == i
                     {
@@ -1068,7 +1130,6 @@ fn render_todo() {
                     y += rh;
                 }
 
-                // 顶层绘制正在拖拽的半透明浮起卡片（带 1px 柔和外框描边增强分离感）
                 if let Some(d) = active_drag
                     && let Some(item) = st.items.get(d.from_idx)
                 {
@@ -1107,7 +1168,6 @@ fn render_todo() {
                 p,
             );
 
-            // 置顶态隐藏且禁用右下角缩放手柄
             if !st.layer.is_pinned() {
                 draw_resize_grip(ctx, gpu, w, h, p);
             }
@@ -1153,7 +1213,6 @@ fn draw_todo_row(
         p,
     );
 
-    // 文字始终占满整行；已完成态文字淡灰无删除线，悬停删除按钮浮于右侧文字上方
     let text_x = H_PAD + m.todo_text_offset_x;
     let text_w = (w - H_PAD - text_x).max(20.0);
     let mut fg = if is_completed {
@@ -1191,19 +1250,29 @@ fn draw_todo_row(
 }
 
 fn toggle_todo_completed_at(index: usize) {
-    TODO_STATE.with(|cell| {
+    let blocked_by_fault = TODO_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(st) = guard.as_mut()
-            && toggle_todo_completed(&mut st.items, index).is_some()
         {
-            st.row_heights_dirty = true;
-            st.todo_store.queue_save(st.items.clone(), TODO_DEBOUNCE_MS);
-            st.hovered_row = None;
-            st.hovered_bullet_btn = false;
-            st.hovered_delete_btn = false;
-            clamp_scroll(st);
+            if st.todo_store.has_read_fault() {
+                return true;
+            }
+            if toggle_todo_completed(&mut st.items, index).is_some() {
+                st.row_heights_dirty = true;
+                st.todo_store.queue_save(st.items.clone(), TODO_DEBOUNCE_MS);
+                st.hovered_row = None;
+                st.hovered_bullet_btn = false;
+                st.hovered_delete_btn = false;
+                clamp_scroll(st);
+            }
         }
+        false
     });
+    if blocked_by_fault {
+        beep_warning();
+        record_step("Todo", "只读保护态拦截待办完成状态切换");
+        notify_storage_fault("todos.jsonl");
+    }
     render_todo();
 }
 
@@ -1226,14 +1295,17 @@ fn delete_todo_at(index: usize) {
         return;
     };
     if todo_fault {
+        beep_warning();
+        record_step("Todo", "只读保护态拦截待办删除");
         render_todo();
         notify_storage_fault("todos.jsonl");
         return;
     }
 
-    // 先将待删条目持久化至回收站，确认未熔断且落盘成功后再从待办移除，彻底杜绝双边丢失
     let mut rec_items = recycle_store.load().items;
     if recycle_store.has_read_fault() {
+        beep_warning();
+        record_step("Todo", "回收站只读保护态拦截待办删除");
         render_todo();
         notify_storage_fault("recycle_bin.jsonl");
         return;
@@ -1274,7 +1346,7 @@ fn delete_todo_at(index: usize) {
         let _ = todo_store.save_sync(&items_snap);
         record_step("Todo", "已删除待办并移入回收站");
         render_todo();
-        refresh_todo_history_if_open(None);
+        refresh_todo_history_if_open(None, None);
     } else {
         render_todo();
     }
@@ -1303,7 +1375,6 @@ fn open_editor_for(todo_id: Option<String>) {
         if todo_id.is_some() && existing.is_none() {
             return None;
         }
-        // 打开编辑弹窗前清空底层悬停与拖拽态并归静重绘，避免弹窗下方残留高亮
         st.hovered_titlebar = false;
         st.hovered_row = None;
         st.hovered_bullet_btn = false;
@@ -1330,14 +1401,16 @@ fn open_editor_for(todo_id: Option<String>) {
             };
             match todo_id {
                 None => {
-                    // 新建空白忽略
                     if text.is_empty() {
                         return;
                     }
-                    TODO_STATE.with(|cell| {
+                    let blocked = TODO_STATE.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(st) = guard.as_mut()
                         {
+                            if st.todo_store.has_read_fault() {
+                                return true;
+                            }
                             let insert_idx = uncompleted_end_index(&st.items);
                             st.items.insert(
                                 insert_idx,
@@ -1361,30 +1434,51 @@ fn open_editor_for(todo_id: Option<String>) {
                             }
                             clamp_scroll(st);
                         }
+                        false
                     });
+                    if blocked {
+                        beep_warning();
+                        record_step("Todo", "只读保护态拦截新建待办");
+                        notify_storage_fault("todos.jsonl");
+                    }
                     render_todo();
                 }
                 Some(id) => {
-                    // 编辑空白视作删除（按 ID 定位防非模态期间索引漂移错删）
                     if text.is_empty() {
                         delete_todo_by_id(&id);
                         return;
                     }
-                    let updated = TODO_STATE.with(|cell| {
+                    enum EditRes {
+                        None,
+                        Updated,
+                        Fault,
+                    }
+                    let res = TODO_STATE.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(st) = guard.as_mut()
-                            && let Some(item) = st.items.iter_mut().find(|it| it.id == id)
                         {
-                            item.title = text;
-                            st.row_heights_dirty = true;
-                            st.todo_store.queue_save(st.items.clone(), TODO_DEBOUNCE_MS);
-                            clamp_scroll(st);
-                            return true;
+                            if st.todo_store.has_read_fault() {
+                                return EditRes::Fault;
+                            }
+                            if let Some(item) = st.items.iter_mut().find(|it| it.id == id) {
+                                item.title = text;
+                                st.row_heights_dirty = true;
+                                st.todo_store.queue_save(st.items.clone(), TODO_DEBOUNCE_MS);
+                                clamp_scroll(st);
+                                return EditRes::Updated;
+                            }
                         }
-                        false
+                        EditRes::None
                     });
-                    if updated {
-                        render_todo();
+                    match res {
+                        EditRes::Updated => render_todo(),
+                        EditRes::Fault => {
+                            beep_warning();
+                            record_step("Todo", "只读保护态拦截待办内容编辑");
+                            notify_storage_fault("todos.jsonl");
+                            render_todo();
+                        }
+                        EditRes::None => {}
                     }
                 }
             }
@@ -1393,12 +1487,8 @@ fn open_editor_for(todo_id: Option<String>) {
 }
 
 fn ensure_class_registered() {
-    TODO_REG.with(|flag| {
-        if *flag.borrow() {
-            return;
-        }
+    TODO_REG.call_once(|| {
         register_window_class(TODO_CLASS, Some(todo_wnd_proc), true);
-        *flag.borrow_mut() = true;
     });
 }
 
@@ -1408,29 +1498,11 @@ unsafe extern "system" fn todo_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // 1. TaskbarCreated 广播（零 RefCell 提前拦截）
-    let taskbar_msg = WM_TASKBAR_CREATED_ATOM.load(Ordering::Relaxed);
-    if taskbar_msg != 0 && msg == taskbar_msg {
-        if !IS_PINNED_ATOM.load(Ordering::Relaxed) {
-            bind_owner_to_progman(hwnd);
-        }
-        let cb = TODO_STATE.with(|cell| {
-            cell.try_borrow()
-                .ok()
-                .and_then(|g| g.as_ref().map(|s| Rc::clone(&s.callbacks.on_taskbar_recreated)))
-        });
-        if let Some(cb) = cb {
-            cb();
-        }
-        return LRESULT(0);
-    }
-
     match msg {
         WM_CLOSE => {
             hide_todo_main_outside_borrow();
             LRESULT(0)
         }
-        // 2. Win+D 四重免疫防隐藏/最小化拦截（100% 零 RefCell 借用 + IS_VISIBLE_ATOM 防复活隐藏窗）
         WM_SYSCOMMAND => {
             if (wparam.0 & 0xFFF0) == SC_MINIMIZE as usize {
                 return LRESULT(0);
@@ -1489,14 +1561,23 @@ unsafe extern "system" fn todo_wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => paint_window(hwnd, render_todo),
+        WM_DISPLAYCHANGE => {
+            ensure_todo_bounds_visible_after_display_change(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER => {
             let tid = wparam.0;
-            if tid == TIMER_ZORDER_DELAY {
+            if tid == TIMER_ZORDER_DELAY || tid == TIMER_WIND_RECHECK {
                 unsafe {
-                    let _ = KillTimer(Some(hwnd), TIMER_ZORDER_DELAY);
+                    let _ = KillTimer(Some(hwnd), tid);
                 }
-                if IS_VISIBLE_ATOM.load(Ordering::Acquire) {
-                    ensure_window_above_desktop(hwnd, IS_PINNED_ATOM.load(Ordering::Relaxed));
+                if IS_VISIBLE_ATOM.load(Ordering::Acquire)
+                    && !IS_EXPLICITLY_HIDING.load(Ordering::Acquire)
+                {
+                    let _ = ensure_window_above_desktop_if_covered(
+                        hwnd,
+                        IS_PINNED_ATOM.load(Ordering::Relaxed),
+                    );
                 }
                 return LRESULT(0);
             }
@@ -1575,7 +1656,6 @@ unsafe extern "system" fn todo_wnd_proc(
                         st.scroll_offset += step;
                         clamp_scroll(st);
                         if (st.scroll_offset - before).abs() > 0.01 {
-                            // 滚屏后立即同步重算目标插槽，保持避让位置紧贴指针
                             recompute_drag_target(st);
                             return true;
                         }
@@ -1590,7 +1670,6 @@ unsafe extern "system" fn todo_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => {
-            // 编辑弹窗存活或双击关闭后的短抑制窗内，不抢焦且不触发系统报错音
             if should_block_owner_input() {
                 return LRESULT(MA_NOACTIVATE as isize);
             }
@@ -1634,7 +1713,6 @@ unsafe extern "system" fn todo_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return;
                 };
-                let scale = st.dpi as f32 / 96.0;
 
                 if let Some((nw, nh, pw, ph)) = st.resize.compute_clamped(hwnd, st.dpi, MIN_W, MIN_H)
                 {
@@ -1653,10 +1731,8 @@ unsafe extern "system" fn todo_wnd_proc(
                     return;
                 }
 
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
 
-                // 拖拽排序状态更新（仅允许在同分区内部排序，按起拖真实偏移跟随）
                 if st.drag.is_some() {
                     if let Some(d) = st.drag.as_mut() {
                         d.last_mouse_y_dip = my;
@@ -1796,9 +1872,7 @@ unsafe extern "system" fn todo_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return DownAction::None;
                 };
-                let scale = st.dpi as f32 / 96.0;
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
                 let prefs_open = PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed);
 
                 match try_capture_discrete_press(st, mx, my, prefs_open) {
@@ -1872,15 +1946,11 @@ unsafe extern "system" fn todo_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return DblAct::None;
                 };
-                // 清理前一次单击可能挂起的未激活拖拽态
                 st.drag = None;
                 st.pressed = None;
-                let scale = st.dpi as f32 / 96.0;
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
                 let prefs_open = PREFERENCES_OPEN_ATOM.load(Ordering::Relaxed);
 
-                // 快速连击顶栏按钮/完成圆环/删除键时照常响应按下态，不吞第 2 击
                 match try_capture_discrete_press(st, mx, my, prefs_open) {
                     DiscretePressHit::Captured => return DblAct::CapturePressed,
                     DiscretePressHit::Blocked => return DblAct::None,
@@ -1930,16 +2000,14 @@ unsafe extern "system" fn todo_wnd_proc(
                 ToggleComplete(usize),
                 Delete(usize),
             }
-            let (was_resizing, had_active_drag, up_action) = TODO_STATE.with(|cell| {
+            let (was_resizing, had_active_drag, drag_blocked_by_fault, up_action) = TODO_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return (false, false, UpAction::None);
+                    return (false, false, false, UpAction::None);
                 };
                 let Some(st) = guard.as_mut() else {
-                    return (false, false, UpAction::None);
+                    return (false, false, false, UpAction::None);
                 };
-                let scale = st.dpi as f32 / 96.0;
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
 
                 if let Some(pressed) = st.pressed.take() {
                     let act = match pressed {
@@ -2000,7 +2068,7 @@ unsafe extern "system" fn todo_wnd_proc(
                             }
                         }
                     };
-                    return (false, false, act);
+                    return (false, false, false, act);
                 }
 
                 let was_r = st.resize.finish();
@@ -2008,11 +2076,14 @@ unsafe extern "system" fn todo_wnd_proc(
                     st.row_heights_dirty = true;
                 }
                 let mut active_drag = false;
+                let mut drag_blocked_by_fault = false;
                 if let Some(d) = st.drag.take()
                     && d.drag_active
                 {
                     active_drag = true;
-                    if d.from_idx != d.target_idx
+                    if st.todo_store.has_read_fault() {
+                        drag_blocked_by_fault = true;
+                    } else if d.from_idx != d.target_idx
                         && d.from_idx < st.items.len()
                         && d.target_idx < st.items.len()
                     {
@@ -2023,7 +2094,7 @@ unsafe extern "system" fn todo_wnd_proc(
                         st.todo_store.queue_save(st.items.clone(), TODO_DEBOUNCE_MS);
                     }
                 }
-                (was_r, active_drag, UpAction::None)
+                (was_r, active_drag, drag_blocked_by_fault, UpAction::None)
             });
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_DRAG_SCROLL);
@@ -2031,6 +2102,11 @@ unsafe extern "system" fn todo_wnd_proc(
             release_window_capture();
             if was_resizing {
                 persist_layer_and_bounds_silent();
+            }
+            if drag_blocked_by_fault {
+                beep_warning();
+                record_step("Todo", "只读保护态拦截待办拖拽排序");
+                notify_storage_fault("todos.jsonl");
             }
             match up_action {
                 UpAction::NewTodo => {
@@ -2064,7 +2140,6 @@ unsafe extern "system" fn todo_wnd_proc(
                 UpAction::Delete(idx) => delete_todo_at(idx),
                 UpAction::Redraw => render_todo(),
                 UpAction::None => {
-                    // 哪怕拖回原位松手也必须重绘以擦除半透明浮动拖拽层
                     if had_active_drag || was_resizing {
                         render_todo();
                     }
@@ -2103,12 +2178,9 @@ unsafe extern "system" fn todo_wnd_proc(
                     .and_then(|g| g.as_ref().map(|st| (st.width_dip, st.height_dip)))
             });
             if let Some((w_dip, h_dip)) = cur_size
-                && let Some((new_dpi, _, _)) =
-                    apply_wm_dpichanged(hwnd, wparam, lparam, Some((w_dip, h_dip)))
+                && let Some((new_dpi, pw, ph)) =
+                    apply_wm_dpichanged(hwnd, wparam, lparam, w_dip, h_dip)
             {
-                let s = new_dpi as f32 / 96.0;
-                let pw = (w_dip * s).round().max(1.0) as u32;
-                let ph = (h_dip * s).round().max(1.0) as u32;
                 TODO_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(st) = guard.as_mut()

@@ -1,14 +1,11 @@
-//! 常用短语浮窗（按需可隐，固定宽 `300 DIP`，自适应高 `<= 380`，插入符跟随，单键 `1`~`9` 直选，无痕借道粘贴）。
-
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::fs;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT,
 };
@@ -16,12 +13,11 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_RETURN, VK_RWIN,
-    VK_SHIFT, VK_UP,
+    SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetWindowRect, HWND_TOPMOST, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_APP, WM_CAPTURECHANGED,
+    CreateWindowExW, DefWindowProcW, HWND_TOPMOST, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
     WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_SYSCHAR, WM_SYSKEYDOWN, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -32,11 +28,11 @@ use crate::domain::clipboard_policy::quick_pick_index;
 use crate::domain::model::QuickPhraseItem;
 use crate::domain::window_layout::compute_popup_position;
 use crate::platform::clipboard_io::{SelfPasteGuard, execute_quick_phrase_seamless_paste};
-use crate::platform::hooks::set_quick_phrase_popup_visible;
+use crate::platform::hooks::{is_vk_down, is_win_down, set_quick_phrase_popup_visible};
 use crate::platform::theme_sys::ThemePalette;
 use crate::platform::win_layer::{
-    force_set_foreground_window, get_caret_anchor_or_mouse, monitor_work_area_for_point_px,
-    record_step,
+    force_set_foreground_window, get_caret_anchor_or_mouse, is_deactivated_to_external,
+    monitor_work_area_for_point_px, record_step,
 };
 use crate::storage::jsonl::JsonLinesStorage;
 use crate::storage::paths::AppPaths;
@@ -49,8 +45,9 @@ use crate::ui::widgets::{
     draw_row_highlight, draw_selection_pill, draw_text, draw_thin_scrollbar, draw_window_shell,
 };
 use crate::ui::windows::window_shell::{
-    apply_wm_dpichanged, paint_window, register_window_class, release_window_capture,
-    set_window_capture, track_mouse_leave,
+    apply_wm_dpichanged, is_screen_point_outside_window, lparam_point_dip, lparam_point_px,
+    paint_window, register_window_class, release_window_capture, set_window_capture,
+    track_mouse_leave,
 };
 
 const PHRASE_CLASS: PCWSTR = w!("WinKit_QuickPhraseWindow_v3");
@@ -85,7 +82,6 @@ const WM_APP_HIDE_AFTER_PASTE: u32 = WM_APP + 31;
 
 static PHRASE_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 
-/// 获取常用短语浮窗句柄。
 pub fn quick_phrase_window_hwnd() -> HWND {
     HWND(PHRASE_HWND_RAW.load(Ordering::Relaxed) as *mut c_void)
 }
@@ -115,26 +111,24 @@ struct QuickPhraseState {
     scroll_offset: f32,
 }
 
+static PHRASE_REG: Once = Once::new();
+
 thread_local! {
     static PHRASE_STATE: RefCell<Option<QuickPhraseState>> = const { RefCell::new(None) };
-    static PHRASE_REG: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// 初始化按需可隐常用短语浮窗（缺失文件时自动落盘内置 3 条默认短语）。
 pub fn init_quick_phrase_window(
     gpu: Rc<SharedGpu>,
     palette: ThemePalette,
     paths: AppPaths,
     paste_guard: Arc<SelfPasteGuard>,
 ) -> HWND {
-    ensure_class_registered();
-    let _ = paths.ensure_directories();
+    PHRASE_REG.call_once(|| {
+        register_window_class(PHRASE_CLASS, Some(phrase_wnd_proc), false);
+    });
 
-    // 常用短语面向用户手工编辑，禁用 ReadFault 熔断并启用黄条 + 内存缓存回退
+    // 短语文件允许用户手工编辑，刻意关闭读熔断（false）改走提示条与内存回退
     let storage = JsonLinesStorage::<QuickPhraseItem>::new(paths.phrases(), false);
-    if !paths.phrases().exists() {
-        let _ = storage.save(&QuickPhraseItem::default_phrases());
-    }
 
     let init_w = gpu.content_metrics().phrase_win_w;
     let hwnd = unsafe {
@@ -188,7 +182,6 @@ pub fn init_quick_phrase_window(
     hwnd
 }
 
-/// 热重载 `Data/phrases.jsonl` 并在目标窗口插入符（回退鼠标）防溢出弹出。
 pub fn show_quick_phrase_near_caret(target_hwnd: HWND) {
     let (anchor_pt, used_caret) = get_caret_anchor_or_mouse(target_hwnd);
     let (work, scale) = monitor_work_area_for_point_px(anchor_pt);
@@ -244,7 +237,6 @@ pub fn show_quick_phrase_near_caret(target_hwnd: HWND) {
     }
 }
 
-/// 隐藏短语浮窗（可选归还前台焦点）并立即释放 DXGI 交换链。
 pub fn hide_quick_phrase_window(restore_focus: bool) {
     let info = PHRASE_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -271,7 +263,6 @@ pub fn hide_quick_phrase_window(restore_focus: bool) {
     }
 }
 
-/// 全局鼠标点击外部自动隐藏。
 pub fn handle_quick_phrase_global_mouse_down(screen_x: i32, screen_y: i32) {
     let should_hide = PHRASE_STATE.with(|cell| {
         let Ok(guard) = cell.try_borrow() else {
@@ -283,22 +274,13 @@ pub fn handle_quick_phrase_global_mouse_down(screen_x: i32, screen_y: i32) {
         if !st.is_visible {
             return false;
         }
-        let mut rc = RECT::default();
-        if unsafe { GetWindowRect(st.hwnd, &mut rc).is_ok() } {
-            !(screen_x >= rc.left
-                && screen_x <= rc.right
-                && screen_y >= rc.top
-                && screen_y <= rc.bottom)
-        } else {
-            false
-        }
+        is_screen_point_outside_window(st.hwnd, screen_x, screen_y)
     });
     if should_hide {
         hide_quick_phrase_window(false);
     }
 }
 
-/// 更新主题色板与内容字号（若浮窗处于可见态则同步适配新宽高/行高并重绘）。
 pub fn update_quick_phrase_theme(palette: ThemePalette) {
     let info = PHRASE_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
@@ -355,8 +337,7 @@ pub fn update_quick_phrase_theme(palette: ThemePalette) {
     }
 }
 
-/// 确保 `Data/phrases.jsonl` 存在（若缺失则自动写入默认短语，供设置页“编辑”按钮调用）。
-pub fn ensure_phrases_file_exists(paths: &AppPaths) {
+fn ensure_phrases_file_exists(paths: &AppPaths) {
     let _ = paths.ensure_directories();
     if !paths.phrases().exists() {
         let store = JsonLinesStorage::<QuickPhraseItem>::new(paths.phrases(), false);
@@ -364,12 +345,17 @@ pub fn ensure_phrases_file_exists(paths: &AppPaths) {
     }
 }
 
-/// 将短语库恢复为内置默认短语并同步刷新内存缓存（供设置页“重置”按钮在借用外委托调用）。
-pub fn reset_default_phrases(paths: &AppPaths) {
-    let _ = paths.ensure_directories();
+pub fn reset_default_phrases(paths: &AppPaths) -> bool {
+    if paths.ensure_directories().is_err() {
+        record_step("QuickPhrase", "重置常用短语失败（无法创建数据目录）");
+        return false;
+    }
     let defaults = QuickPhraseItem::default_phrases();
     let store = JsonLinesStorage::<QuickPhraseItem>::new(paths.phrases(), false);
-    let _ = store.save(&defaults);
+    if store.save(&defaults).is_err() {
+        record_step("QuickPhrase", "重置常用短语写盘失败");
+        return false;
+    }
     PHRASE_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(st) = guard.as_mut()
@@ -382,30 +368,33 @@ pub fn reset_default_phrases(paths: &AppPaths) {
         }
     });
     record_step("QuickPhrase", "已将常用短语库重置为默认条目");
+    true
 }
 
 fn reload_phrases(st: &mut QuickPhraseState) {
     st.has_format_error = false;
-    if !st.paths.phrases().exists() {
-        let _ = st.storage.save(&QuickPhraseItem::default_phrases());
-    }
+    ensure_phrases_file_exists(&st.paths);
 
     let report = st.storage.load();
-    if !report.items.is_empty() {
+    let valid_items: Vec<QuickPhraseItem> = report
+        .items
+        .into_iter()
+        .filter(|it| !it.content.trim().is_empty())
+        .collect();
+    if !valid_items.is_empty() {
         st.has_format_error = report.corrupted_count > 0;
-        st.last_valid_cache = report.items.clone();
-        st.items = report.items;
-    } else {
-        let raw = fs::read_to_string(st.paths.phrases()).unwrap_or_default();
-        if !raw.trim().is_empty() {
-            st.has_format_error = true;
-            if !st.last_valid_cache.is_empty() {
-                st.items = st.last_valid_cache.clone();
-            }
+        st.last_valid_cache = valid_items.clone();
+        st.items = valid_items;
+    } else if report.corrupted_count > 0 {
+        st.has_format_error = true;
+        if !st.last_valid_cache.is_empty() {
+            st.items = st.last_valid_cache.clone();
         } else {
-            st.last_valid_cache.clear();
             st.items.clear();
         }
+    } else {
+        st.last_valid_cache.clear();
+        st.items.clear();
     }
 }
 
@@ -426,7 +415,6 @@ fn select_and_paste_phrase(index: usize, from_click: bool) {
     let Some((content, target, phrase_hwnd, guard)) = plan else {
         return;
     };
-    // 统一在后台线程先抢锁与全格式快照，再等左键松开并 PostMessageW 回主线程安全隐窗
     if execute_quick_phrase_seamless_paste(
         content,
         target,
@@ -439,6 +427,11 @@ fn select_and_paste_phrase(index: usize, from_click: bool) {
     }
 }
 
+pub fn open_phrases_file_in_notepad(paths: &AppPaths) {
+    ensure_phrases_file_exists(paths);
+    let _ = Command::new("notepad.exe").arg(paths.phrases()).spawn();
+}
+
 fn open_phrases_in_notepad() {
     let paths = PHRASE_STATE.with(|cell| {
         cell.try_borrow()
@@ -447,8 +440,7 @@ fn open_phrases_in_notepad() {
     });
     hide_quick_phrase_window(false);
     if let Some(p) = paths {
-        ensure_phrases_file_exists(&p);
-        let _ = Command::new("notepad.exe").arg(p.phrases()).spawn();
+        open_phrases_file_in_notepad(&p);
     }
 }
 
@@ -529,9 +521,14 @@ fn render_phrases() {
                     }
                 }
                 let fmt_warn = gpu.fmt_meta();
+                let warn_msg = if st.last_valid_cache.is_empty() {
+                    "数据格式异常，请点击编辑修复"
+                } else {
+                    "短语文件存在格式异常，已使用上次有效缓存"
+                };
                 draw_text(
                     ctx,
-                    "短语文件存在格式异常，已使用上次有效缓存",
+                    warn_msg,
                     &fmt_warn,
                     RectF::new(warn_rc.x + 8.0, warn_rc.y, warn_rc.w - 16.0, warn_rc.h),
                     p.warning_text,
@@ -610,16 +607,6 @@ fn vk_to_digit(vk: u32) -> Option<u8> {
     }
 }
 
-fn ensure_class_registered() {
-    PHRASE_REG.with(|flag| {
-        if *flag.borrow() {
-            return;
-        }
-        register_window_class(PHRASE_CLASS, Some(phrase_wnd_proc), false);
-        *flag.borrow_mut() = true;
-    });
-}
-
 unsafe extern "system" fn phrase_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -629,6 +616,20 @@ unsafe extern "system" fn phrase_wnd_proc(
     match msg {
         WM_CLOSE => {
             hide_quick_phrase_window(true);
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize && is_deactivated_to_external(lparam) {
+                let visible = PHRASE_STATE.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|s| s.is_visible))
+                        .unwrap_or(false)
+                });
+                if visible {
+                    hide_quick_phrase_window(false);
+                }
+            }
             LRESULT(0)
         }
         WM_PAINT => paint_window(hwnd, render_phrases),
@@ -644,17 +645,9 @@ unsafe extern "system" fn phrase_wnd_proc(
                 hide_quick_phrase_window(true);
                 return LRESULT(0);
             }
-            // 仅在未按 Ctrl/Shift/Win 时允许主/小键盘单键 1~9（兼 Alt+1~9）直选
-            let ctrl_down =
-                unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
-            let shift_down = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
-            let win_down = unsafe {
-                ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0)
-                    || ((GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0)
-            };
-            if !ctrl_down
-                && !shift_down
-                && !win_down
+            if !is_vk_down(VK_CONTROL)
+                && !is_vk_down(VK_SHIFT)
+                && !is_win_down()
                 && let Some(digit) = vk_to_digit(vk)
             {
                 let picked = PHRASE_STATE.with(|cell| {
@@ -689,7 +682,6 @@ unsafe extern "system" fn phrase_wnd_proc(
                         } else {
                             st.selected_idx = (st.selected_idx + 1).min(st.items.len() - 1);
                         }
-                        // 单轨高亮：方向键导航时清除鼠标悬停残留
                         st.hovered_idx = None;
                         ensure_selected_visible(st);
                     }
@@ -701,10 +693,8 @@ unsafe extern "system" fn phrase_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
-            let mut client_pt = POINT {
-                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            };
+            let (sx, sy) = lparam_point_px(lparam);
+            let mut client_pt = POINT { x: sx, y: sy };
             let pt_ok = unsafe { ScreenToClient(hwnd, &mut client_pt).as_bool() };
             PHRASE_STATE.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut()
@@ -733,9 +723,7 @@ unsafe extern "system" fn phrase_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return false;
                 };
-                let scale = st.dpi as f32 / 96.0;
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
 
                 let hdr_h = phrase_header_h(&st.gpu);
                 let new_edit = edit_btn_rect(st.width_dip, hdr_h).contains(mx, my);
@@ -781,9 +769,7 @@ unsafe extern "system" fn phrase_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return ClickAct::None;
                 };
-                let scale = st.dpi as f32 / 96.0;
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
                 let hdr_h = phrase_header_h(&st.gpu);
                 if edit_btn_rect(st.width_dip, hdr_h).contains(mx, my) {
                     st.hovered_edit_btn = true;
@@ -817,9 +803,7 @@ unsafe extern "system" fn phrase_wnd_proc(
                     return (false, false);
                 }
                 st.pressed_edit_btn = false;
-                let scale = st.dpi as f32 / 96.0;
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
                 let hdr_h = phrase_header_h(&st.gpu);
                 (true, edit_btn_rect(st.width_dip, hdr_h).contains(mx, my))
             });
@@ -858,12 +842,9 @@ unsafe extern "system" fn phrase_wnd_proc(
                     .and_then(|g| g.as_ref().map(|st| (st.width_dip, st.height_dip)))
             });
             if let Some((w_dip, h_dip)) = cur_size
-                && let Some((new_dpi, _, _)) =
-                    apply_wm_dpichanged(hwnd, wparam, lparam, Some((w_dip, h_dip)))
+                && let Some((new_dpi, pw, ph)) =
+                    apply_wm_dpichanged(hwnd, wparam, lparam, w_dip, h_dip)
             {
-                let s = new_dpi as f32 / 96.0;
-                let pw = (w_dip * s).round().max(1.0) as u32;
-                let ph = (h_dip * s).round().max(1.0) as u32;
                 PHRASE_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(st) = guard.as_mut()

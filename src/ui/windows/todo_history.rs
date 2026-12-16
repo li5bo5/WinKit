@@ -1,19 +1,17 @@
-//! 待办历史（回收站）窗口（默认 `320×440`，最小 `240×260`，`Topmost`，用完即毁；支持单项还原/彻底删除与清空二次确认）。
-
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Once;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
-use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, IDC_ARROW, IDC_SIZENWSE,
-    LoadCursorW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WS_EX_NOREDIRECTIONBITMAP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, IDC_SIZENWSE, LoadCursorW, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowPos,
+    ShowWindow, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -34,8 +32,9 @@ use crate::ui::widgets::{
 };
 use crate::ui::windows::window_shell::{
     ResizeSession, apply_wm_dpichanged, begin_caption_drag_and_clamp, center_rect_on_primary_px,
-    confirm_native_yes_no, notify_storage_fault, paint_window, register_window_class,
-    release_window_capture, set_window_capture, sync_window_dpi_size, track_mouse_leave,
+    confirm_native_yes_no, cursor_client_dip, lparam_point_dip, notify_storage_fault, paint_window,
+    register_window_class, release_window_capture, set_window_capture, sync_window_dpi_size,
+    track_mouse_leave,
 };
 
 const HIST_CLASS: PCWSTR = w!("WinKit_TodoHistoryWindow_v3");
@@ -90,12 +89,12 @@ struct HistoryState {
     on_restore: Rc<dyn Fn(RecycleBinItem) -> bool>,
 }
 
+static HIST_REG: Once = Once::new();
+
 thread_local! {
     static HIST_STATE: RefCell<Option<HistoryState>> = const { RefCell::new(None) };
-    static HIST_REG: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// 打开或激活待办历史窗口，并按 `retention_days` 惰性清理过期记录。
 pub fn show_todo_history_window(
     gpu: Rc<SharedGpu>,
     palette: ThemePalette,
@@ -124,7 +123,9 @@ pub fn show_todo_history_window(
         return;
     }
 
-    ensure_class_registered();
+    HIST_REG.call_once(|| {
+        register_window_class(HIST_CLASS, Some(hist_wnd_proc), false);
+    });
 
     let (work, p_scale) = monitor_work_area_for_point_px(POINT { x: 0, y: 0 });
     let max_h_dip = ((work.height() as f32 / p_scale.max(1.0)) - 32.0).max(MIN_H);
@@ -199,14 +200,38 @@ pub fn show_todo_history_window(
     }
 }
 
-/// 同步刷新已打开历史窗口的数据或主题。
-pub fn refresh_todo_history_if_open(palette: Option<ThemePalette>) {
+pub fn update_todo_history_theme(palette: ThemePalette) {
+    let info = HIST_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(st) = guard.as_mut()
+        {
+            st.palette = palette;
+            st.heights_dirty = true;
+            let had_press = st.pressed.take().is_some();
+            clamp_scroll(st);
+            return Some((st.hwnd, had_press));
+        }
+        None
+    });
+    if let Some((hwnd, had_press)) = info {
+        if had_press {
+            release_window_capture();
+        }
+        apply_window_backdrop(hwnd, palette.is_dark);
+        render_history();
+    }
+}
+
+pub fn refresh_todo_history_if_open(palette: Option<ThemePalette>, retention_days: Option<i32>) {
     let info = HIST_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(st) = guard.as_mut()
         {
             if let Some(p) = palette {
                 st.palette = p;
+            }
+            if let Some(days) = retention_days {
+                st.retention_days = days;
             }
             let had_press = st.pressed.is_some();
             reload_and_prune_items(st);
@@ -225,7 +250,6 @@ pub fn refresh_todo_history_if_open(palette: Option<ThemePalette>) {
     }
 }
 
-/// 关闭并销毁历史窗口。
 pub fn close_todo_history_window() {
     let hwnd = HIST_STATE.with(|cell| cell.try_borrow().ok().and_then(|g| g.as_ref().map(|s| s.hwnd)));
     if let Some(hwnd) = hwnd {
@@ -243,7 +267,6 @@ fn reload_and_prune_items(st: &mut HistoryState) {
     if prune_expired_recycle_bin(&mut loaded, now_epoch_secs(), st.retention_days) {
         let _ = st.storage.save(&loaded);
     }
-    // 按 DeletedAt 纳秒时间戳倒序展示（兼容 v2 7 位小数秒、v3 3 位小数秒与不同时区偏移）
     loaded.sort_by(|a, b| {
         parse_iso8601_epoch_nanos(&b.deleted_at)
             .cmp(&parse_iso8601_epoch_nanos(&a.deleted_at))
@@ -294,11 +317,7 @@ fn hit_test_history_row(
 }
 
 fn sync_hover_from_cursor(st: &mut HistoryState) {
-    let mut pt = POINT::default();
-    if unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(st.hwnd, &mut pt).as_bool() } {
-        let scale = st.dpi as f32 / 96.0;
-        let mx = pt.x as f32 / scale;
-        let my = pt.y as f32 / scale;
+    if let Some((mx, my)) = cursor_client_dip(st.hwnd, st.dpi) {
         let (row, btn) = hit_test_history_row(st, mx, my);
         st.hovered_row = row;
         st.hovered_card_btn = btn;
@@ -556,16 +575,6 @@ fn render_history() {
     });
 }
 
-fn ensure_class_registered() {
-    HIST_REG.with(|flag| {
-        if *flag.borrow() {
-            return;
-        }
-        register_window_class(HIST_CLASS, Some(hist_wnd_proc), false);
-        *flag.borrow_mut() = true;
-    });
-}
-
 unsafe extern "system" fn hist_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -610,7 +619,6 @@ unsafe extern "system" fn hist_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return;
                 };
-                let scale = st.dpi as f32 / 96.0;
                 if let Some((nw, nh, pw, ph)) = st.resize.compute_clamped(hwnd, st.dpi, MIN_W, MIN_H)
                 {
                     st.width_dip = nw;
@@ -625,8 +633,7 @@ unsafe extern "system" fn hist_wnd_proc(
                     return;
                 }
 
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
                 let grip = RectF::new(st.width_dip - 14.0, st.height_dip - 14.0, 14.0, 14.0);
                 cursor_resize = st.pressed.is_none() && grip.contains(mx, my);
 
@@ -698,9 +705,7 @@ unsafe extern "system" fn hist_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return DownAction::None;
                 };
-                let scale = st.dpi as f32 / 96.0;
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
 
                 let m = st.gpu.content_metrics();
                 if close_btn_rect(st.width_dip, m.title_bar_h).contains(mx, my) {
@@ -765,9 +770,7 @@ unsafe extern "system" fn hist_wnd_proc(
                     return (false, ClickAction::None);
                 };
                 if let Some(pressed) = st.pressed.take() {
-                    let scale = st.dpi as f32 / 96.0;
-                    let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                    let (mx, my) = lparam_point_dip(lparam, st.dpi);
                     let m = st.gpu.content_metrics();
                     let act = match pressed {
                         HistPressed::Close
@@ -842,7 +845,6 @@ unsafe extern "system" fn hist_wnd_proc(
                     let _ = DestroyWindow(hwnd);
                 },
                 ClickAction::Restore(cb, item, mx, my) => {
-                    // 先确保待办主窗写盘成功，再从回收站移除并落盘，防止目标故障时双边丢失
                     let target_id = item.id.clone();
                     if cb(item) {
                         let save_job = HIST_STATE.with(|cell| {
@@ -873,7 +875,6 @@ unsafe extern "system" fn hist_wnd_proc(
                 }
                 ClickAction::ConfirmClear => {
                     render_history();
-                    // 严禁在 RefCell 借用期内弹原生确认框，借用释放后再二次确认
                     if confirm_native_yes_no(
                         hwnd,
                         "清空待办历史",
@@ -925,12 +926,9 @@ unsafe extern "system" fn hist_wnd_proc(
                     .and_then(|g| g.as_ref().map(|st| (st.width_dip, st.height_dip)))
             });
             if let Some((w_dip, h_dip)) = cur_size
-                && let Some((new_dpi, _, _)) =
-                    apply_wm_dpichanged(hwnd, wparam, lparam, Some((w_dip, h_dip)))
+                && let Some((new_dpi, pw, ph)) =
+                    apply_wm_dpichanged(hwnd, wparam, lparam, w_dip, h_dip)
             {
-                let s = new_dpi as f32 / 96.0;
-                let pw = (w_dip * s).round().max(1.0) as u32;
-                let ph = (h_dip * s).round().max(1.0) as u32;
                 HIST_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(st) = guard.as_mut()

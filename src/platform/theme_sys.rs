@@ -9,7 +9,6 @@ use windows::core::{PCWSTR, w};
 
 use crate::platform::win_layer::encode_str_wide_nul;
 
-/// 构造标准 `D2D1_COLOR_F`（0..=255 RGB 与 0.0..=1.0 Alpha）。
 #[inline]
 pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -20,13 +19,11 @@ pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-/// 构造 `D2D1_COLOR_F`（ARGB 均为 0..=255）。
 #[inline]
 pub fn argb_u8(a: u8, r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     rgba(r, g, b, f32::from(a) / 255.0)
 }
 
-/// 将系统强调色以极低权重柔和混入中性基底（模拟 Windows 11 Mica 微妙染色，避免整窗高饱和刺眼）。
 #[inline]
 pub fn blend_mica_tint(neutral: (u8, u8, u8), accent: (u8, u8, u8), weight: f32) -> (u8, u8, u8) {
     let w = weight.clamp(0.0, 1.0);
@@ -38,7 +35,6 @@ pub fn blend_mica_tint(neutral: (u8, u8, u8), accent: (u8, u8, u8), weight: f32)
     (mix(neutral.0, accent.0), mix(neutral.1, accent.1), mix(neutral.2, accent.2))
 }
 
-/// 窗口纯半透明背景不透明度曲线（对齐 v2 `ThemeManager`：`alpha = clamp(floor(240 * opacity / 100), 30, 255) / 255`）。
 #[inline]
 pub fn compute_window_bg_alpha(window_opacity: i32) -> f32 {
     let pct = window_opacity.clamp(40, 100) as f32 / 100.0;
@@ -46,7 +42,6 @@ pub fn compute_window_bg_alpha(window_opacity: i32) -> f32 {
     alpha_u8 / 255.0
 }
 
-/// 全局语义色板（收口纯半透明主题色与各控件交互色，避免硬编码散落）。
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub is_dark: bool,
@@ -96,14 +91,12 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// 根据主题模式（`"System"` / `"Light"` / `"Dark"`）与窗口不透明度（`40..=100`）解析完整语义色板。
     pub fn resolve(theme_mode: &str, window_opacity: i32) -> Self {
         let (base_rgb, is_dark) = resolve_base_color_and_darkness(theme_mode);
         Self::from_base(base_rgb, is_dark, window_opacity)
     }
 
-    /// 根据已知基色与深浅色生成语义色板（纯函数，可用于单元测试）。
-    pub fn from_base(base_rgb: (u8, u8, u8), is_dark: bool, window_opacity: i32) -> Self {
+    fn from_base(base_rgb: (u8, u8, u8), is_dark: bool, window_opacity: i32) -> Self {
         let bg_alpha = compute_window_bg_alpha(window_opacity);
         let window_bg = rgba(base_rgb.0, base_rgb.1, base_rgb.2, bg_alpha);
 
@@ -262,7 +255,6 @@ fn resolve_base_color_and_darkness(theme_mode: &str) -> ((u8, u8, u8), bool) {
 const RUN_SUBKEY: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("WinKit");
 
-/// 读取当前是否启用开机自启（校验非空白且指向当前可执行文件路径，对齐 C# `AutoStartHelper.IsAutoStartEnabled`）。
 pub fn is_auto_start_enabled() -> bool {
     let Some(existing) = read_auto_start_value() else {
         return false;
@@ -277,8 +269,7 @@ pub fn is_auto_start_enabled() -> bool {
     }
 }
 
-/// 读取当前注册表自启值字符串。
-pub fn read_auto_start_value() -> Option<String> {
+fn read_auto_start_value() -> Option<String> {
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_READ, &mut hkey).is_err() {
@@ -315,7 +306,6 @@ pub fn read_auto_start_value() -> Option<String> {
     }
 }
 
-/// 开启或关闭开机自启（写入 `"\"{exePath}\""` 或删除键 `"WinKit"`）。
 pub fn set_auto_start(enabled: bool) -> bool {
     let exe_path = match std::env::current_exe() {
         Ok(p) => p,
@@ -324,8 +314,7 @@ pub fn set_auto_start(enabled: bool) -> bool {
     set_auto_start_for_path(enabled, &exe_path)
 }
 
-/// 为指定路径设置开机自启键。
-pub fn set_auto_start_for_path(enabled: bool, exe_path: &Path) -> bool {
+fn set_auto_start_for_path(enabled: bool, exe_path: &Path) -> bool {
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
@@ -354,7 +343,6 @@ pub fn set_auto_start_for_path(enabled: bool, exe_path: &Path) -> bool {
     }
 }
 
-/// 启动时若已开启开机自启（非空白值）且可执行路径发生移动，自动同步更新注册表路径。
 pub fn check_and_sync_auto_start_path() {
     let Some(existing) = read_auto_start_value() else {
         return;

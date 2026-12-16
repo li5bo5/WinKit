@@ -6,12 +6,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 
-/// 为无边框 DComp 窗口应用纯半透明配置与 Win11 原生硬件圆角（Win10 由 DComp `IDCompositionRectangleClip` 兜底圆角）。
-///
-/// 窗口真实透明度完全由 DirectComposition 预乘 Alpha 表面上的 `ThemePalette::window_bg` 控制，
-/// 不叠加系统 Acrylic / Mica 模糊层，避免低透明度发雾或 100% 档位不实。
-///
-/// 铁律：**严禁在持有 `RefCell` 借用期间调用**（`DwmSetWindowAttribute` 可能同步触发窗口重入消息）。
+// 严禁在持有 RefCell 借用期间调用：DwmSetWindowAttribute 可能同步触发窗口重入消息
 pub fn apply_window_backdrop(hwnd: HWND, is_dark: bool) {
     if hwnd.0.is_null() {
         return;

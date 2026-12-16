@@ -4,20 +4,16 @@ use crate::domain::model::{
     ClipboardItem, RecycleBinItem, parse_iso8601_epoch_nanos, parse_iso8601_epoch_secs,
 };
 
-/// 剪贴板最大允许置顶数量（文本与图片共享 3 个名额；超限时 FIFO 自动顶替最早置顶项退回普通区）。
 pub const MAX_PINNED_ITEMS: usize = 3;
 
-/// 剪贴板非置顶文本保留上限有效区间 `[100, 500]`。
 pub const MIN_PASTE_MAX_ITEMS: i32 = 100;
 pub const MAX_PASTE_MAX_ITEMS: i32 = 500;
 
-/// 非置顶图片缓存默认空间上限（MB，当配置值 `<= 0` 时兜底使用）。
 pub const DEFAULT_IMAGE_MAX_STORAGE_MB: i32 = 100;
 
-/// 孤立图片缓存文件清理宽限期（3 分钟 = 180 秒，防止异步入队误删）。
+// 孤立图片清理宽限期，防止后台异步落盘/入队中的新图被误删
 pub const ORPHAN_IMAGE_GRACE_SECS: i64 = 180;
 
-/// 回收站默认保留天数兜底值。
 pub const DEFAULT_RECYCLE_BIN_RETENTION_DAYS: i32 = 60;
 
 fn pinned_sort_key(item: &ClipboardItem) -> i128 {
@@ -28,7 +24,6 @@ fn pinned_sort_key(item: &ClipboardItem) -> i128 {
         .unwrap_or(0)
 }
 
-/// 将剪贴板列表稳定排序为：置顶区按 `(PinnedAt ?? CreatedAt)` 降序在前，非置顶区保留相对顺序在后。
 pub fn sort_pinned_first(items: &mut Vec<ClipboardItem>) {
     let mut pinned: Vec<ClipboardItem> = Vec::new();
     let mut unpinned: Vec<ClipboardItem> = Vec::new();
@@ -44,12 +39,6 @@ pub fn sort_pinned_first(items: &mut Vec<ClipboardItem>) {
     items.extend(unpinned);
 }
 
-/// 启动加载时的全量排序与置顶上限收口：
-/// - 置顶区按 `(PinnedAt ?? CreatedAt)` 降序；
-/// - 非置顶区按 `CreatedAt` 降序；
-/// - 若存在超出 [`MAX_PINNED_ITEMS`] 的旧置顶项，按置顶时间自动将最早的多余置顶转为普通项（不丢数据）。
-///
-/// 返回 `true` 表示发生了旧置顶超限降级，调用方可同步落盘。
 pub fn sort_on_load(items: &mut Vec<ClipboardItem>) -> bool {
     let mut pinned: Vec<ClipboardItem> = Vec::new();
     let mut unpinned: Vec<ClipboardItem> = Vec::new();
@@ -71,8 +60,6 @@ pub fn sort_on_load(items: &mut Vec<ClipboardItem>) -> bool {
     enforce_pin_limit(items, MAX_PINNED_ITEMS)
 }
 
-/// 强制保障置顶数量不超过 `max_pinned`：按置顶时间保留最新 `max_pinned` 条，
-/// 其余最早置顶项自动取消置顶并按原 `created_at` 退回普通区（绝不丢数据）。
 pub fn enforce_pin_limit(items: &mut Vec<ClipboardItem>, max_pinned: usize) -> bool {
     let pinned_count = items.iter().filter(|i| i.is_pinned).count();
     if pinned_count <= max_pinned {
@@ -82,7 +69,6 @@ pub fn enforce_pin_limit(items: &mut Vec<ClipboardItem>, max_pinned: usize) -> b
     sort_pinned_first(items);
     let excess = pinned_count - max_pinned;
     let mut demoted = Vec::with_capacity(excess);
-    // 置顶区位于 0..pinned_count 且按置顶时间降序，尾部 max_pinned..pinned_count 为最早置顶项
     for _ in 0..excess {
         let mut item = items.remove(max_pinned);
         item.is_pinned = false;
@@ -98,7 +84,6 @@ pub fn enforce_pin_limit(items: &mut Vec<ClipboardItem>, max_pinned: usize) -> b
     true
 }
 
-/// 公共去重并继承置顶态辅助（文本与图片去重共用同一形状）。
 fn dedup_and_inherit_pin<F>(
     items: &mut Vec<ClipboardItem>,
     new_item: &mut ClipboardItem,
@@ -132,9 +117,6 @@ where
     removed
 }
 
-/// 新增一条剪贴板条目并执行去重、置顶继承、跳顶插入、置顶上限兜底与非置顶文本折半淘汰。
-///
-/// 返回所有被去重替换或超限淘汰的旧条目（调用方据此清理可能存在的旧图片磁盘文件）。
 pub fn add_clipboard_item(
     items: &mut Vec<ClipboardItem>,
     mut new_item: ClipboardItem,
@@ -154,7 +136,6 @@ pub fn add_clipboard_item(
                 it.is_text() && it.content.as_deref().unwrap_or("").trim() == new_trimmed
             }));
         } else {
-            // 关闭文本去重时，仅与最新一条非置顶文本相同时忽略
             if let Some(latest_unpinned_text) = items.iter().find(|i| !i.is_pinned && i.is_text())
                 && latest_unpinned_text.content.as_deref().unwrap_or("").trim() == new_trimmed
             {
@@ -165,7 +146,6 @@ pub fn add_clipboard_item(
         && let Some(hash) = new_item.image_hash.clone()
         && !hash.is_empty()
     {
-        // 图片始终按 64 位大写 HEX SHA-256 去重并继承置顶态
         removed.extend(dedup_and_inherit_pin(items, &mut new_item, |it| {
             it.is_image() && it.image_hash.as_deref() == Some(hash.as_str())
         }));
@@ -185,7 +165,6 @@ pub fn add_clipboard_item(
     removed
 }
 
-/// 清空全部非置顶剪贴板条目（严格保留全部置顶项），返回被移除的条目列表供清理对应磁盘图片。
 pub fn clear_unpinned_items(items: &mut Vec<ClipboardItem>) -> Vec<ClipboardItem> {
     let mut kept = Vec::with_capacity(items.len());
     let mut removed = Vec::new();
@@ -200,7 +179,6 @@ pub fn clear_unpinned_items(items: &mut Vec<ClipboardItem>) -> Vec<ClipboardItem
     removed
 }
 
-/// 对非置顶文本条目执行超限折半淘汰（置顶项与图片项完全豁免）。
 pub fn enforce_max_text_capacity(
     items: &mut Vec<ClipboardItem>,
     paste_max_items: i32,
@@ -220,19 +198,12 @@ pub fn enforce_max_text_capacity(
     let to_remove_indices: Vec<usize> = unpinned_text_indices[keep_count..].to_vec();
     let mut removed = Vec::with_capacity(to_remove_indices.len());
 
-    // 从后往前删以保持前方索引稳定
     for idx in to_remove_indices.into_iter().rev() {
         removed.push(items.remove(idx));
     }
     removed
 }
 
-/// 切换指定条目的置顶状态（上限 [`MAX_PINNED_ITEMS`] = 3 条）。返回切换后的 `is_pinned`。
-///
-/// - 置顶时：打上置顶标签并排入置顶区；若超出 3 条上限，在全量列表中按 `PinnedAt`（回退 `CreatedAt`）
-///   自动取消最早置顶项并顺滑退回普通区（FIFO 轮替，绝不丢数据）；
-/// - 取消置顶时：摘除置顶标签，按条目原本的复制时间（`created_at`）插回普通区对应位置；
-///   若时间缺失/无效，或与普通区已有条目时间完全相同（发生顺序冲突），则兜底放入普通区第一条。
 pub fn toggle_pin_item(
     items: &mut Vec<ClipboardItem>,
     id: &str,
@@ -262,7 +233,6 @@ pub fn toggle_pin_item(
     Ok(target_pin)
 }
 
-/// 计算取消置顶条目在普通区（`unpinned_start..`）中的目标插入下标。
 fn compute_unpin_insert_index(
     items: &[ClipboardItem],
     unpinned_start: usize,
@@ -273,7 +243,6 @@ fn compute_unpin_insert_index(
     };
 
     let unpinned = &items[unpinned_start..];
-    // 若普通区存在时间戳完全相同的条目（顺序冲突），直接兜底放到普通区第一条
     if unpinned
         .iter()
         .any(|it| parse_iso8601_epoch_nanos(&it.created_at) == Some(target_ts))
@@ -281,7 +250,6 @@ fn compute_unpin_insert_index(
         return unpinned_start;
     }
 
-    // 普通区按时间从新到旧排列：找到第一个严格早于 target_ts 的位置插入；否则放末尾
     for (rel_idx, it) in unpinned.iter().enumerate() {
         if let Some(other_ts) = parse_iso8601_epoch_nanos(&it.created_at)
             && other_ts < target_ts
@@ -292,10 +260,6 @@ fn compute_unpin_insert_index(
     items.len()
 }
 
-/// 将指定非置顶文本条目上浮至普通区最顶（手动置顶区下方第 1 位）并刷新 `created_at`。
-///
-/// - 图片条目、已手动置顶条目或不存在的 ID 均不修改并返回 `false`；
-/// - 若目标已在普通区第 1 位，仍刷新 `created_at` 并返回 `true`，确保重启加载与取消置顶归位排序一致。
 pub fn promote_unpinned_text_to_top(
     items: &mut Vec<ClipboardItem>,
     id: &str,
@@ -317,7 +281,24 @@ pub fn promote_unpinned_text_to_top(
     true
 }
 
-/// 按关键词过滤剪贴板列表：关键词非空时隐藏全部图片，仅对文本执行大小写不敏感子串匹配。
+fn contains_case_insensitive_ascii(haystack: &str, needle_ascii: &[u8]) -> bool {
+    if needle_ascii.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_ascii.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_ascii))
+}
+
+fn can_use_ascii_fold_byte_match(needle: &str) -> bool {
+    needle.chars().all(|ch| {
+        ch.is_ascii()
+            || (ch.to_lowercase().eq(std::iter::once(ch))
+                && ch.to_uppercase().eq(std::iter::once(ch)))
+    })
+}
+
 pub fn filter_clipboard_items<'a>(
     items: &'a [ClipboardItem],
     keyword: &str,
@@ -325,6 +306,20 @@ pub fn filter_clipboard_items<'a>(
     let trimmed = keyword.trim();
     if trimmed.is_empty() {
         return items.iter().enumerate().collect();
+    }
+    if can_use_ascii_fold_byte_match(trimmed) {
+        let needle = trimmed.as_bytes();
+        return items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                item.is_text()
+                    && item
+                        .content
+                        .as_deref()
+                        .is_some_and(|c| contains_case_insensitive_ascii(c, needle))
+            })
+            .collect();
     }
     let needle = trimmed.to_lowercase();
     items
@@ -335,13 +330,11 @@ pub fn filter_clipboard_items<'a>(
                 && item
                     .content
                     .as_deref()
-                    .map(|c| c.to_lowercase().contains(&needle))
-                    .unwrap_or(false)
+                    .is_some_and(|c| c.to_lowercase().contains(&needle))
         })
         .collect()
 }
 
-/// 序号直选（`1`~`9`）映射至当前可见列表 `0..9` 下标（供常用短语窗使用）。
 pub fn quick_pick_index(visible_len: usize, digit_1_to_9: u8) -> Option<usize> {
     if !(1..=9).contains(&digit_1_to_9) {
         return None;
@@ -350,7 +343,6 @@ pub fn quick_pick_index(visible_len: usize, digit_1_to_9: u8) -> Option<usize> {
     (idx < visible_len).then_some(idx)
 }
 
-/// 计算四阶段图片清理中的阶段 1（天数淘汰）与阶段 2（空间上限折半淘汰）需移除的条目 ID。
 pub fn plan_image_cleanup_ids(
     items: &[ClipboardItem],
     now_epoch_secs: i64,
@@ -369,7 +361,6 @@ pub fn plan_image_cleanup_ids(
     let mut to_remove_ids = Vec::new();
     let mut survivors: Vec<(&ClipboardItem, i64)> = Vec::new();
 
-    // 阶段 1：仅针对非置顶图片执行过期天数淘汰
     for item in items.iter().filter(|i| i.is_image() && !i.is_pinned) {
         let ts = parse_iso8601_epoch_secs(&item.created_at).unwrap_or(now_epoch_secs);
         if ts < cutoff {
@@ -379,7 +370,6 @@ pub fn plan_image_cleanup_ids(
         }
     }
 
-    // 阶段 2：存活非置顶图片总空间超过上限，按时间升序一次性折半 ceil(n/2) 淘汰最旧项
     let total_size: i64 = survivors.iter().map(|(i, _)| i.image_size.max(0)).sum();
     if total_size > max_bytes && !survivors.is_empty() {
         survivors.sort_by_key(|(_, ts)| *ts);
@@ -392,7 +382,6 @@ pub fn plan_image_cleanup_ids(
     to_remove_ids
 }
 
-/// 阶段 4 孤立图片文件判定：未被现存条目引用且修改时间距今满 3 分钟（`180s`）的文件。
 pub fn plan_orphan_image_files(
     disk_files: &[(String, i64)],
     referenced_lower_paths: &HashSet<String>,
@@ -409,7 +398,6 @@ pub fn plan_orphan_image_files(
         .collect()
 }
 
-/// 回收站过期条目惰性清理（`DeletedAt < now - retention_days`；`retention_days <= 0` 兜底 `60`）。
 pub fn prune_expired_recycle_bin(
     items: &mut Vec<RecycleBinItem>,
     now_epoch_secs: i64,
@@ -461,7 +449,6 @@ mod tests {
         assert_eq!(items[0].content.as_deref(), Some("alpha"));
         assert_eq!(items[1].content.as_deref(), Some("beta"));
 
-        // 再次复制 alpha，旧置顶项被移除但新项继承置顶态与 PinnedAt
         let removed = add_clipboard_item(
             &mut items,
             mk_text("  alpha  ", "2026-11-26T10:05:00Z"),
@@ -476,7 +463,6 @@ mod tests {
     #[test]
     fn enforces_pin_limit_of_3_with_fifo_rotation_and_halves_unpinned_text() {
         let mut items = Vec::new();
-        // 先放 3 条置顶（置顶时间依次递增）
         for i in 0..3 {
             let ts = format!("2026-11-26T10:00:0{i}Z");
             add_clipboard_item(&mut items, mk_text(&format!("pin-{i}"), &ts), true, 100);
@@ -490,7 +476,6 @@ mod tests {
         }
         assert_eq!(items.iter().filter(|i| i.is_pinned).count(), 3);
 
-        // 第 4 条置顶自动顶替最早置顶的 pin-0（退回普通区不丢数据）
         add_clipboard_item(&mut items, mk_text("pin-3", "2026-11-26T10:00:09Z"), true, 100);
         let fourth_id = items
             .iter()
@@ -505,7 +490,6 @@ mod tests {
             .filter_map(|i| i.content.as_deref())
             .collect();
         assert_eq!(pinned_names, vec!["pin-3", "pin-2", "pin-1"]);
-        // pin-0 仍在列表中且已取消置顶
         let pin0 = items
             .iter()
             .find(|i| i.content.as_deref() == Some("pin-0"))
@@ -516,7 +500,6 @@ mod tests {
         add_clipboard_item(&mut items, mk_img("H1", 1024, "2026-11-26T10:00:00Z"), true, 100);
         add_clipboard_item(&mut items, mk_img("H2", 1024, "2026-11-26T10:00:00Z"), true, 100);
 
-        // 再写入 100 条不同非置顶文本（含 pin-0 共 101 条 > 100），应折半保留 50 条
         for i in 0..100 {
             add_clipboard_item(
                 &mut items,
@@ -593,7 +576,6 @@ mod tests {
             keep2.clone(),
             keep3.clone(),
         ];
-        // 上限 50MB：EXP 超 15 天被阶段 1 移除；剩余 K1/K2/K3 共 90MB > 50MB，折半 ceil(3/2)=2 移除 K1、K2
         let remove_ids = plan_image_cleanup_ids(&items, now, 15, 50);
         assert!(remove_ids.contains(&expired.id));
         assert!(remove_ids.contains(&keep1.id));
@@ -601,11 +583,9 @@ mod tests {
         assert!(!remove_ids.contains(&keep3.id));
         assert!(!remove_ids.contains(&pinned_old.id));
 
-        // max_storage_mb <= 0 必须兜底为 100 MB（而非 1 MB），90MB 存活图片不应被误折半
         let fallback_remove = plan_image_cleanup_ids(&items, now, 15, 0);
         assert_eq!(fallback_remove, vec![expired.id.clone()]);
 
-        // 孤立文件 3 分钟宽限期测试
         let mut refs = HashSet::new();
         refs.insert("c:\\data\\used.png".to_string());
         let disk = vec![
@@ -621,13 +601,22 @@ mod tests {
     fn filter_hides_images_when_keyword_present_and_quick_pick_maps_1_to_9() {
         let items = vec![
             mk_img("IMG1", 1024, "2026-11-26T10:00:00Z"),
-            mk_text("Hello WinKit", "2026-11-26T10:01:00Z"),
-            mk_text("Rust Native", "2026-11-26T10:02:00Z"),
+            mk_text("Hello WinKit 中文检索", "2026-11-26T10:01:00Z"),
+            mk_text("Rust Native Привет", "2026-11-26T10:02:00Z"),
         ];
         assert_eq!(filter_clipboard_items(&items, "").len(), 3);
         let filtered = filter_clipboard_items(&items, "winkit");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].0, 1);
+        let filtered_zh = filter_clipboard_items(&items, "中文");
+        assert_eq!(filtered_zh.len(), 1);
+        assert_eq!(filtered_zh[0].0, 1);
+        let filtered_mixed = filter_clipboard_items(&items, "WINKIT 中文");
+        assert_eq!(filtered_mixed.len(), 1);
+        assert_eq!(filtered_mixed[0].0, 1);
+        let filtered_unicode = filter_clipboard_items(&items, "ПРИВЕТ");
+        assert_eq!(filtered_unicode.len(), 1);
+        assert_eq!(filtered_unicode[0].0, 2);
 
         assert_eq!(quick_pick_index(3, 1), Some(0));
         assert_eq!(quick_pick_index(3, 3), Some(2));
@@ -639,14 +628,12 @@ mod tests {
     #[test]
     fn unpin_restores_original_created_order_and_falls_back_to_first_on_conflict() {
         let mut items = Vec::new();
-        // 按时间先后复制 A -> B -> C（列表顺序：C, B, A）
         add_clipboard_item(&mut items, mk_text("A", "2026-11-27T10:00:00.100+08:00"), true, 300);
         add_clipboard_item(&mut items, mk_text("B", "2026-11-27T10:00:00.500+08:00"), true, 300);
         add_clipboard_item(&mut items, mk_text("C", "2026-11-27T10:00:01.000+08:00"), true, 300);
         let a_id = items.iter().find(|x| x.content.as_deref() == Some("A")).unwrap().id.clone();
         let b_id = items.iter().find(|x| x.content.as_deref() == Some("B")).unwrap().id.clone();
 
-        // 置顶 B 和 A，期间又复制了最新的 D
         toggle_pin_item(&mut items, &b_id, "2026-11-27T10:01:00.000+08:00").unwrap();
         toggle_pin_item(&mut items, &a_id, "2026-11-27T10:02:00.000+08:00").unwrap();
         add_clipboard_item(&mut items, mk_text("D", "2026-11-27T10:03:00.000+08:00"), true, 300);
@@ -656,22 +643,18 @@ mod tests {
         }
         assert_eq!(names(&items), vec!["A", "B", "D", "C"]);
 
-        // 取消置顶 B -> 放回 C 后面
         toggle_pin_item(&mut items, &b_id, "2026-11-27T10:04:00.000+08:00").unwrap();
         assert_eq!(names(&items), vec!["A", "D", "C", "B"]);
 
-        // 取消置顶 A -> 放回普通区最末尾
         toggle_pin_item(&mut items, &a_id, "2026-11-27T10:05:00.000+08:00").unwrap();
         assert_eq!(names(&items), vec!["D", "C", "B", "A"]);
 
-        // 再把 C 置顶后取消置顶 -> 应精准回到 D 与 B 之间
         let c_id = items.iter().find(|x| x.content.as_deref() == Some("C")).unwrap().id.clone();
         toggle_pin_item(&mut items, &c_id, "2026-11-27T10:06:00.000+08:00").unwrap();
         assert_eq!(names(&items), vec!["C", "D", "B", "A"]);
         toggle_pin_item(&mut items, &c_id, "2026-11-27T10:07:00.000+08:00").unwrap();
         assert_eq!(names(&items), vec!["D", "C", "B", "A"]);
 
-        // 冲突场景：E 与 B 拥有完全相同的 created_at，另有置顶项 D
         let d_id = items.iter().find(|x| x.content.as_deref() == Some("D")).unwrap().id.clone();
         toggle_pin_item(&mut items, &d_id, "2026-11-27T10:08:00.000+08:00").unwrap();
         let mut e_item = mk_text("E", "2026-11-27T10:00:00.500+08:00");
@@ -681,11 +664,9 @@ mod tests {
         items.insert(0, e_item);
         sort_pinned_first(&mut items);
 
-        // 取消置顶 E：与普通区 B 时间冲突 -> 兜底放到普通区第一条（仍在置顶项 D 下方）
         toggle_pin_item(&mut items, &e_id, "2026-11-27T10:10:00.000+08:00").unwrap();
         assert_eq!(names(&items), vec!["D", "E", "C", "B", "A"]);
 
-        // 时间无效场景：F 的 created_at 为空 -> 兜底放到普通区第一条
         let mut f_item = mk_text("F", "");
         f_item.is_pinned = true;
         f_item.pinned_at = Some("2026-11-27T10:11:00.000+08:00".to_string());
@@ -725,35 +706,27 @@ mod tests {
                 .collect()
         }
 
-        // 初始顺序：置顶区 [p2, p1]，普通区 [t2, IMG1, t1]
         assert_eq!(labels(&items), vec!["p2", "p1", "t2", "IMG:IMG1", "t1"]);
 
-        // 1. 已手动置顶项不触发上浮
         assert!(!promote_unpinned_text_to_top(&mut items, &p1_id, "2026-11-27T10:05:00Z"));
         assert_eq!(labels(&items), vec!["p2", "p1", "t2", "IMG:IMG1", "t1"]);
 
-        // 2. 图片项不触发上浮
         assert!(!promote_unpinned_text_to_top(&mut items, &img_id, "2026-11-27T10:05:01Z"));
         assert_eq!(labels(&items), vec!["p2", "p1", "t2", "IMG:IMG1", "t1"]);
 
-        // 3. 不存在的 ID 返回 false
         assert!(!promote_unpinned_text_to_top(&mut items, "missing-id", "2026-11-27T10:05:02Z"));
 
-        // 4. 普通文本 t1 上浮至普通区第 1 位（置顶区下方），并刷新 created_at
         assert!(promote_unpinned_text_to_top(&mut items, &t1_id, "2026-11-27T10:06:00Z"));
         assert_eq!(labels(&items), vec!["p2", "p1", "t1", "t2", "IMG:IMG1"]);
         assert_eq!(items[2].created_at, "2026-11-27T10:06:00Z");
 
-        // 5. 已在普通区第 1 位的 t1 再次上浮，位置不变且时间刷新
         assert!(promote_unpinned_text_to_top(&mut items, &t1_id, "2026-11-27T10:07:00Z"));
         assert_eq!(labels(&items), vec!["p2", "p1", "t1", "t2", "IMG:IMG1"]);
         assert_eq!(items[2].created_at, "2026-11-27T10:07:00Z");
 
-        // 6. 模拟重启重新加载 sort_on_load，顺序完全保持
         assert!(!sort_on_load(&mut items));
         assert_eq!(labels(&items), vec!["p2", "p1", "t1", "t2", "IMG:IMG1"]);
 
-        // 7. 灌满 100 条旧文本后将最旧一条上浮，再触发折半淘汰时刚用过的旧文本不被误删
         let mut cap_items = Vec::new();
         for i in 0..100 {
             add_clipboard_item(

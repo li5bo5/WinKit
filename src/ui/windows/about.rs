@@ -1,7 +1,6 @@
-//! 关于窗口（`280 × 175`，`Topmost`，居中，全窗可拖，`Esc`/失焦关闭，用完即毁）。
-
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -26,8 +25,8 @@ use crate::ui::surface::WindowSurface;
 use crate::ui::tokens::{H_PAD, RADIUS_WINDOW};
 use crate::ui::widgets::{RectF, draw_card, draw_card_divider, draw_text, draw_window_shell};
 use crate::ui::windows::window_shell::{
-    apply_wm_dpichanged, begin_caption_drag_and_clamp, center_rect_on_primary_px, paint_window,
-    register_window_class, sync_window_dpi_size, track_mouse_leave,
+    apply_wm_dpichanged, begin_caption_drag_and_clamp, center_rect_on_primary_px, lparam_point_dip,
+    paint_window, register_window_class, sync_window_dpi_size, track_mouse_leave,
 };
 
 const ABOUT_CLASS: PCWSTR = w!("WinKit_AboutWindow_v3");
@@ -47,14 +46,13 @@ struct AboutState {
     opened_at: Instant,
 }
 
+static ABOUT_CLASS_REG: Once = Once::new();
+
 thread_local! {
     static ABOUT_STATE: RefCell<Option<AboutState>> = const { RefCell::new(None) };
-    static ABOUT_CLASS_REG: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// 打开或激活“关于 WinKit”弹窗（单实例，用完即毁）。
 pub fn show_about_window(gpu: Rc<SharedGpu>, palette: ThemePalette) {
-    // 若已打开，更新主题并置前激活
     let existing = ABOUT_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
             && let Some(st) = guard.as_mut()
@@ -75,7 +73,9 @@ pub fn show_about_window(gpu: Rc<SharedGpu>, palette: ThemePalette) {
         return;
     }
 
-    ensure_class_registered();
+    ABOUT_CLASS_REG.call_once(|| {
+        register_window_class(ABOUT_CLASS, Some(about_wnd_proc), false);
+    });
 
     let m = gpu.content_metrics();
     let init_w = m.about_w;
@@ -136,7 +136,6 @@ pub fn show_about_window(gpu: Rc<SharedGpu>, palette: ThemePalette) {
     }
 }
 
-/// 同步刷新已打开关于窗口的主题色板与全局字号尺寸。
 pub fn update_about_theme(palette: ThemePalette) {
     let info = ABOUT_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
@@ -177,7 +176,6 @@ pub fn update_about_theme(palette: ThemePalette) {
     }
 }
 
-/// 主动关闭并销毁关于窗口。
 pub fn close_about_window() {
     let hwnd = ABOUT_STATE.with(|cell| cell.try_borrow().ok().and_then(|g| g.as_ref().map(|s| s.hwnd)));
     if let Some(hwnd) = hwnd {
@@ -185,16 +183,6 @@ pub fn close_about_window() {
             let _ = DestroyWindow(hwnd);
         }
     }
-}
-
-fn ensure_class_registered() {
-    ABOUT_CLASS_REG.with(|flag| {
-        if *flag.borrow() {
-            return;
-        }
-        register_window_class(ABOUT_CLASS, Some(about_wnd_proc), false);
-        *flag.borrow_mut() = true;
-    });
 }
 
 fn compute_about_card_columns(
@@ -288,7 +276,6 @@ fn render_about() {
         let _ = surf.render(gpu, |ctx| {
             draw_window_shell(ctx, w, h, p, false);
 
-            // 顶部：WinKit + 圆角版本徽章垂直居中对齐
             draw_text(
                 ctx,
                 "WinKit",
@@ -316,7 +303,6 @@ fn render_about() {
             }
             draw_text(ctx, &version_str, &fmt_meta_center, badge_rc, p.accent_text);
 
-            // 中部 Win11 原生属性卡（左标签 + 右数值 + 极淡行间微分隔线）
             draw_card(ctx, card_rc, p);
             draw_text(ctx, "作者", &fmt_sm, RectF::new(label_x, y1, label_w, row_h), p.text_secondary);
             draw_text(ctx, "li5bo5", &fmt_sm_right, RectF::new(val_x, y1, val_max_w, row_h), p.text_primary);
@@ -346,7 +332,6 @@ fn render_about() {
             draw_text(ctx, "开源协议", &fmt_sm, RectF::new(label_x, y3, label_w, row_h), p.text_secondary);
             draw_text(ctx, "AGPL-3.0", &fmt_sm_right, RectF::new(val_x, y3, val_max_w, row_h), p.text_primary);
 
-            // 底部版权信息
             draw_text(
                 ctx,
                 "© 2026 li5bo5. All Rights Reserved.",
@@ -397,8 +382,6 @@ unsafe extern "system" fn about_wnd_proc(
         }
         WM_MOUSEMOVE => {
             track_mouse_leave(hwnd);
-            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let (changed, over_link) = ABOUT_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
                     return (false, false);
@@ -406,8 +389,8 @@ unsafe extern "system" fn about_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return (false, false);
                 };
-                let scale = st.dpi as f32 / 96.0;
-                let over = st.link_rect.contains(x_px / scale, y_px / scale);
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
+                let over = st.link_rect.contains(mx, my);
                 let changed = st.link_hovered != over;
                 st.link_hovered = over;
                 (changed, over)
@@ -440,15 +423,13 @@ unsafe extern "system" fn about_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let over_link = ABOUT_STATE.with(|cell| {
                 cell.try_borrow()
                     .ok()
                     .and_then(|g| {
                         g.as_ref().map(|st| {
-                            let s = st.dpi as f32 / 96.0;
-                            st.link_rect.contains(x_px / s, y_px / s)
+                            let (mx, my) = lparam_point_dip(lparam, st.dpi);
+                            st.link_rect.contains(mx, my)
                         })
                     })
                     .unwrap_or(false)
@@ -476,12 +457,9 @@ unsafe extern "system" fn about_wnd_proc(
                     .and_then(|g| g.as_ref().map(|st| (st.width_dip, st.height_dip)))
             });
             if let Some((aw, ah)) = cur_sz
-                && let Some((new_dpi, _, _)) =
-                    apply_wm_dpichanged(hwnd, wparam, lparam, Some((aw, ah)))
+                && let Some((new_dpi, w_px, h_px)) =
+                    apply_wm_dpichanged(hwnd, wparam, lparam, aw, ah)
             {
-                let scale = new_dpi as f32 / 96.0;
-                let w_px = (aw * scale).round().max(1.0) as u32;
-                let h_px = (ah * scale).round().max(1.0) as u32;
                 ABOUT_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(st) = guard.as_mut()
@@ -531,7 +509,7 @@ mod tests {
             FONT_SIZE_LARGE,
             FONT_SIZE_EXTRA_LARGE,
         ] {
-            let _ = gpu.set_content_font_size(sz);
+            gpu.set_content_font_size(sz);
             let m = gpu.content_metrics();
             let fmt_sm = gpu.fmt_body_sm();
             let card_w = m.about_w - H_PAD * 2.0;

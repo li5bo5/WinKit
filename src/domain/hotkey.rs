@@ -1,7 +1,5 @@
-/// `vv` 双击唤出常用短语的间隔阈值（毫秒，对齐 C# `VV_INTERVAL_THRESHOLD_MS = 350`）。
 pub const VV_INTERVAL_THRESHOLD_MS: i64 = 350;
 
-/// 常用虚拟键码常量（与 Win32 `VK_*` 一致，不依赖 `windows` crate）。
 pub const VK_BACK: u32 = 0x08;
 pub const VK_TAB: u32 = 0x09;
 pub const VK_RETURN: u32 = 0x0D;
@@ -19,7 +17,6 @@ pub const VK_INSERT: u32 = 0x2D;
 pub const VK_DELETE: u32 = 0x2E;
 pub const VK_V: u32 = 0x56;
 
-/// 全局快捷键五元组描述（对齐 C# `HotkeyDescriptor`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HotkeyDescriptor {
     pub vk_code: u32,
@@ -30,7 +27,6 @@ pub struct HotkeyDescriptor {
 }
 
 impl HotkeyDescriptor {
-    /// 解析快捷键字符串（如 `"Ctrl+D"`、`"Win+V"`、`"Win+Shift+F12"`）。
     pub fn parse(text: &str) -> Option<Self> {
         let mut win = false;
         let mut ctrl = false;
@@ -67,7 +63,6 @@ impl HotkeyDescriptor {
         })
     }
 
-    /// 格式化为标准字符串，固定修饰键顺序：`Win+` → `Ctrl+` → `Alt+` → `Shift+` → `{KeyName}`。
     pub fn format(&self) -> Option<String> {
         let key_name = vk_to_name(self.vk_code)?;
         let mut parts = Vec::with_capacity(5);
@@ -87,18 +82,15 @@ impl HotkeyDescriptor {
         Some(parts.join("+"))
     }
 
-    /// 校验是否包含至少一个修饰键或为 F1~F24 功能键（禁止纯字符/导航单键）。
     pub fn has_valid_modifier_or_function_key(&self) -> bool {
         self.win || self.ctrl || self.alt || self.shift || (0x70..=0x87).contains(&self.vk_code)
     }
 
-    /// 判断两个热键五元组是否完全冲突。
     pub fn conflicts_with(&self, other: &Self) -> bool {
         self == other
     }
 }
 
-/// OEM 符号键统一映射表：(vk, 标准展示名, 常规字符, Shift 上档字符, WPF/Windows 别名切片)。
 const OEM_KEY_TABLE: &[(u32, &str, u8, u8, &[&str])] = &[
     (0xC0, "`", b'`', b'~', &["OEM3", "OEMTILDE"]),
     (0xBD, "-", b'-', b'_', &["OEMMINUS"]),
@@ -113,7 +105,6 @@ const OEM_KEY_TABLE: &[(u32, &str, u8, u8, &[&str])] = &[
     (0xDC, "\\", b'\\', b'|', &["OEM5", "OEMPIPE"]),
 ];
 
-/// 虚拟键码转标准显示名（与 [`name_to_vk`] 严格对称）。
 pub fn vk_to_name(vk: u32) -> Option<&'static str> {
     if let Some(&(_, name, _, _, _)) = OEM_KEY_TABLE.iter().find(|&&(code, ..)| code == vk) {
         return Some(name);
@@ -208,7 +199,6 @@ pub fn vk_to_name(vk: u32) -> Option<&'static str> {
     }
 }
 
-/// 键名字符串转 Win32 虚拟键码（兼容 C# `KeyboardHookService.Parse` 全量别名）。
 pub fn name_to_vk(name: &str) -> Option<u32> {
     let trimmed = name.trim();
     if trimmed.len() == 1 {
@@ -272,43 +262,35 @@ pub fn name_to_vk(name: &str) -> Option<u32> {
     }
 }
 
-/// 常用短语双连击状态机动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoubleVAction {
-    /// 放行按键给系统与其他应用。
     PassThrough,
-    /// 拦截并吃掉第 2 个物理触发键，触发后台退格与常用短语弹窗。
     TriggerAndConsume,
 }
 
-/// 判断虚拟键码是否为合法的常用短语连击触发单键（字母 `A`~`Z`、主键盘数字 `0`~`9` 或标点符号键）。
 pub fn is_valid_quick_phrase_trigger_vk(vk: u32) -> bool {
     (0x41..=0x5A).contains(&vk)
         || (0x30..=0x39).contains(&vk)
         || OEM_KEY_TABLE.iter().any(|&(code, ..)| code == vk)
 }
 
-/// 解析常用短语连击触发键字符串为合法虚拟键码（非法或空串时安全回退 `VK_V`）。
 pub fn parse_quick_phrase_trigger_vk(key: &str) -> u32 {
     name_to_vk(key)
         .filter(|&vk| is_valid_quick_phrase_trigger_vk(vk))
         .unwrap_or(VK_V)
 }
 
-/// 将常用短语触发键格式化为规范存储名（如 `"V"`、`";"`、`` "`" ``）。
 pub fn normalize_quick_phrase_trigger_key(key: &str) -> &'static str {
     let vk = parse_quick_phrase_trigger_vk(key);
     vk_to_name(vk).unwrap_or("V")
 }
 
-/// 生成偏好设置展示用的连击字符对（如 `"vv"`、`"uu"`、`";;"`、`` "``" ``）。
 pub fn format_quick_phrase_trigger_pair(key: &str) -> String {
     let norm = normalize_quick_phrase_trigger_key(key);
     let ch = norm.to_ascii_lowercase();
     format!("{ch}{ch}")
 }
 
-/// 中文输入态双连击呼出常用短语纯状态机（支持自定义目标单键，默认 `VK_V`）。
 #[derive(Debug, Clone)]
 pub struct DoubleVStateMachine {
     target_vk: u32,
@@ -331,7 +313,6 @@ impl DoubleVStateMachine {
         }
     }
 
-    /// 更新连击目标虚拟键（切换目标键时自动复位连击与抬起状态）。
     pub fn set_target_vk(&mut self, vk: u32) {
         let next = if is_valid_quick_phrase_trigger_vk(vk) {
             vk
@@ -345,24 +326,20 @@ impl DoubleVStateMachine {
         }
     }
 
-    /// 复位连击记录（热键/Esc/导航键被拦截消耗时调用，防止隔着热键误触发连击）。
     pub fn reset(&mut self) {
         self.last_v_down_ms = 0;
     }
 
-    /// 检查当前触发键是否处于已抬起状态（用于在发跨进程 IME 查询前零成本跳过长按自动重复）。
     pub fn is_trigger_key_released(&self, vk: u32) -> bool {
         vk == self.target_vk && self.v_key_was_released
     }
 
-    /// 处理物理键抬起事件（仅目标键抬起后才允许下一次有效计数，防止长按自动重复）。
     pub fn on_key_up(&mut self, vk: u32) {
         if vk == self.target_vk {
             self.v_key_was_released = true;
         }
     }
 
-    /// 处理物理键按下事件。
     pub fn on_key_down(
         &mut self,
         vk: u32,
@@ -382,7 +359,6 @@ impl DoubleVStateMachine {
             return DoubleVAction::PassThrough;
         }
 
-        // 防长按自动重复：未经历物理 KEYUP 的重复 KEYDOWN 全部忽略
         if !self.v_key_was_released {
             return DoubleVAction::PassThrough;
         }
@@ -397,7 +373,6 @@ impl DoubleVStateMachine {
             return DoubleVAction::PassThrough;
         }
 
-        // 第 1 次按下目标键：仅当前台处于中文输入态时记录时间戳
         if is_chinese_mode && !is_self_foreground {
             self.last_v_down_ms = now_ms;
         } else {
@@ -436,12 +411,10 @@ mod tests {
     fn double_v_triggers_within_350ms_and_rejects_hold_repeat_or_english_or_self() {
         let mut sm = DoubleVStateMachine::new();
 
-        // 1. 正常中文态 200ms 内双击 -> 触发
         assert_eq!(
             sm.on_key_down(VK_V, false, true, true, false, 1000),
             DoubleVAction::PassThrough
         );
-        // 长按重复（未 key_up）不触发
         assert_eq!(
             sm.on_key_down(VK_V, false, true, true, false, 1100),
             DoubleVAction::PassThrough
@@ -453,7 +426,6 @@ mod tests {
         );
         sm.on_key_up(VK_V);
 
-        // 2. 超过 350ms 不触发
         assert_eq!(
             sm.on_key_down(VK_V, false, true, true, false, 2000),
             DoubleVAction::PassThrough
@@ -465,7 +437,6 @@ mod tests {
         );
         sm.on_key_up(VK_V);
 
-        // 3. 中间插入其他键打断
         assert_eq!(
             sm.on_key_down(VK_V, false, true, true, false, 3000),
             DoubleVAction::PassThrough
@@ -481,7 +452,6 @@ mod tests {
         );
         sm.on_key_up(VK_V);
 
-        // 4. 英文态或自身前台不触发
         assert_eq!(
             sm.on_key_down(VK_V, false, true, false, false, 4000),
             DoubleVAction::PassThrough
@@ -506,12 +476,12 @@ mod tests {
 
     #[test]
     fn custom_quick_phrase_trigger_key_validates_and_triggers_in_chinese_mode() {
-        assert!(is_valid_quick_phrase_trigger_vk(0x55)); // U
-        assert!(is_valid_quick_phrase_trigger_vk(0xBA)); // ;
-        assert!(is_valid_quick_phrase_trigger_vk(0xC0)); // `
+        assert!(is_valid_quick_phrase_trigger_vk(0x55));
+        assert!(is_valid_quick_phrase_trigger_vk(0xBA));
+        assert!(is_valid_quick_phrase_trigger_vk(0xC0));
         assert!(!is_valid_quick_phrase_trigger_vk(VK_SPACE));
         assert!(!is_valid_quick_phrase_trigger_vk(VK_RETURN));
-        assert!(!is_valid_quick_phrase_trigger_vk(0x70)); // F1
+        assert!(!is_valid_quick_phrase_trigger_vk(0x70));
 
         assert_eq!(parse_quick_phrase_trigger_vk(";"), 0xBA);
         assert_eq!(parse_quick_phrase_trigger_vk("Enter"), VK_V);
@@ -522,12 +492,10 @@ mod tests {
         let semi_vk = parse_quick_phrase_trigger_vk(";");
         sm.set_target_vk(semi_vk);
 
-        // 旧键 V 不再触发
         assert_eq!(sm.on_key_down(VK_V, false, true, true, false, 1000), DoubleVAction::PassThrough);
         sm.on_key_up(VK_V);
         assert_eq!(sm.on_key_down(VK_V, false, true, true, false, 1100), DoubleVAction::PassThrough);
 
-        // 自定义键 `;` 在中文态 350ms 内连按两次触发
         assert_eq!(sm.on_key_down(semi_vk, false, true, true, false, 2000), DoubleVAction::PassThrough);
         sm.on_key_up(semi_vk);
         assert_eq!(
@@ -536,7 +504,6 @@ mod tests {
         );
         sm.on_key_up(semi_vk);
 
-        // 英文态仍不触发
         assert_eq!(sm.on_key_down(semi_vk, false, true, false, false, 3000), DoubleVAction::PassThrough);
         sm.on_key_up(semi_vk);
         assert_eq!(sm.on_key_down(semi_vk, false, true, false, false, 3100), DoubleVAction::PassThrough);

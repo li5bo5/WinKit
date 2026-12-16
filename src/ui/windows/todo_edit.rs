@@ -1,19 +1,15 @@
-//! 新建 / 编辑待办弹窗（固定宽 `240 DIP`，高度随 1~15 行自适应，支持 `WH_MOUSE_LL` 外部双击提交与排除规则）。
-
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::thread;
-use std::time::Duration;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetDoubleClickTime, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RETURN,
-    VK_RWIN, VK_S, VK_SHIFT,
+    GetDoubleClickTime, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_S, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics,
@@ -31,7 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::domain::text_limit::limit_todo_virtual_length;
-use crate::platform::rich_input::{EditKind, WindowlessRichEdit};
+use crate::platform::hooks::{is_vk_down, is_win_down};
+use crate::platform::rich_input::{EditKind, WindowlessRichEdit, finish_ime_message};
 use crate::platform::theme_sys::ThemePalette;
 use crate::platform::win_layer::{is_point_in_auxiliary_popup, monitor_work_area_for_hwnd_px};
 use crate::ui::backdrop::apply_window_backdrop;
@@ -40,7 +37,8 @@ use crate::ui::surface::WindowSurface;
 use crate::ui::tokens::{H_PAD, RADIUS_WINDOW};
 use crate::ui::widgets::{RectF, draw_input_frame, draw_text, draw_window_shell};
 use crate::ui::windows::window_shell::{
-    begin_caption_drag_and_clamp, paint_window, register_window_class,
+    begin_caption_drag_and_clamp, lparam_point_dip, lparam_point_px, paint_window,
+    register_window_class,
 };
 
 const EDIT_CLASS: PCWSTR = w!("WinKit_TodoEditDialog_v3");
@@ -79,8 +77,9 @@ fn max_input_inner_dip(font_dip: f32) -> f32 {
 
 const WM_APP_EXTERNAL_DBLCLK: u32 = WM_APP + 51;
 const TIMER_CARET_BLINK: usize = 9001;
+const TIMER_HOOK_RETRY: usize = 9002;
+const EDIT_HOOK_RETRY_DELAYS_MS: [u32; 2] = [80, 250];
 
-// 全局原子态供 WH_MOUSE_LL 零锁读取
 static EDIT_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static EDIT_HOOK_RAW: AtomicIsize = AtomicIsize::new(0);
 static LAST_CLICK_MS: AtomicU64 = AtomicU64::new(0);
@@ -96,13 +95,11 @@ static EDIT_IS_OPEN: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_OWNER_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static SWALLOW_NEXT_RETURN_CHAR: AtomicU32 = AtomicU32::new(0);
 
-/// 注册当前辅助浮窗 HWND（剪贴板与常用短语），供编辑窗外部双击排除规则实时读取。
 pub fn set_auxiliary_popup_hwnds(clipboard_hwnd: HWND, phrase_hwnd: HWND) {
     AUX_POPUP_1.store(clipboard_hwnd.0 as isize, Ordering::Relaxed);
     AUX_POPUP_2.store(phrase_hwnd.0 as isize, Ordering::Relaxed);
 }
 
-/// 查询编辑弹窗当前句柄（若打开）。
 pub fn active_todo_edit_hwnd() -> Option<HWND> {
     let raw = EDIT_HWND_RAW.load(Ordering::Relaxed);
     if raw != 0 {
@@ -112,14 +109,10 @@ pub fn active_todo_edit_hwnd() -> Option<HWND> {
     }
 }
 
-/// 当前编辑弹窗是否打开。
 pub fn is_todo_edit_open() -> bool {
     EDIT_IS_OPEN.load(Ordering::Acquire)
 }
 
-/// 底层待办主窗是否应屏蔽鼠标交互与窗口激活：
-/// 1) 编辑弹窗存活期间全程屏蔽；
-/// 2) 双击外部/原位关闭后的极短抑制窗（`220ms`）内继续吸收第 2 击残余鼠标事件，防止透传重开新窗。
 pub fn should_block_owner_input() -> bool {
     if EDIT_IS_OPEN.load(Ordering::Acquire) {
         return true;
@@ -135,12 +128,17 @@ fn mark_owner_input_suppressed(now_ms: u64) {
     );
 }
 
-/// 主动关闭取消当前编辑弹窗。
 pub fn close_todo_edit_dialog() {
     if let Some(hwnd) = active_todo_edit_hwnd() {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+    }
+}
+
+pub fn commit_and_close_todo_edit_dialog() {
+    if is_todo_edit_open() {
+        commit_and_close(true);
     }
 }
 
@@ -157,14 +155,15 @@ struct EditDialogState {
     input_frame_dip: RectF,
     on_done: Option<Box<dyn FnOnce(Option<String>)>>,
     submitted: bool,
+    hook_retry_step: u8,
 }
+
+static EDIT_REG: Once = Once::new();
 
 thread_local! {
     static EDIT_STATE: RefCell<Option<EditDialogState>> = const { RefCell::new(None) };
-    static EDIT_REG: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// 打开新建或编辑待办弹窗（相对 `owner_hwnd` 居中，跟随其置顶层级）。
 pub fn open_todo_edit_dialog(
     owner_hwnd: HWND,
     owner_pinned: bool,
@@ -173,11 +172,12 @@ pub fn open_todo_edit_dialog(
     palette: ThemePalette,
     on_done: impl FnOnce(Option<String>) + 'static,
 ) {
-    // 若已有旧编辑窗，先关闭并清零残留回车吞字标志与旧抑制窗
     close_todo_edit_dialog();
     SUPPRESS_OWNER_UNTIL_MS.store(0, Ordering::Release);
     SWALLOW_NEXT_RETURN_CHAR.store(0, Ordering::Relaxed);
-    ensure_class_registered();
+    EDIT_REG.call_once(|| {
+        register_window_class(EDIT_CLASS, Some(edit_wnd_proc), true);
+    });
 
     let is_new = initial_text.is_none();
     let m = gpu.content_metrics();
@@ -260,6 +260,7 @@ pub fn open_todo_edit_dialog(
         input_frame_dip,
         on_done: Some(Box::new(on_done)),
         submitted: false,
+        hook_retry_step: 0,
     };
 
     let (target_h_dip, fits_without_scroll) = measure_desired_dialog_height_dip(&state);
@@ -311,13 +312,21 @@ pub fn open_todo_edit_dialog(
     });
 
     apply_window_backdrop(hwnd, palette.is_dark);
-    install_external_dblclk_hook();
+    let hook_ok = install_external_dblclk_hook();
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
         let _ = SetTimer(Some(hwnd), TIMER_CARET_BLINK, 260, None);
+        if !hook_ok {
+            let _ = SetTimer(
+                Some(hwnd),
+                TIMER_HOOK_RETRY,
+                EDIT_HOOK_RETRY_DELAYS_MS[0],
+                None,
+            );
+        }
     }
 
     EDIT_STATE.with(|cell| {
@@ -325,16 +334,14 @@ pub fn open_todo_edit_dialog(
             && let Some(st) = guard.as_mut()
         {
             st.rich.set_focus(true);
-            // 编辑已有待办打开默认全选，新建待办聚焦空输入框
             if !st.is_new {
-                st.rich.set_selection(0, -1);
+                st.rich.select_all();
             }
         }
     });
     render_edit();
 }
 
-/// 刷新主题色板与内容字号（如系统主题变动或设置页实时预览字号）。
 pub fn update_todo_edit_theme(palette: ThemePalette) {
     let info = EDIT_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
@@ -409,7 +416,7 @@ fn compute_inner_rect_px(frame_dip: RectF, scale: f32) -> RECT {
     let frame_r = (frame_dip.right() * scale).round() as i32;
     let frame_b = (frame_dip.bottom() * scale).round() as i32;
     let pad_x = (INPUT_PAD_X * scale).round() as i32;
-    // 上边距取 round、下边距取 floor：既确保 inner_h >= 实测自然行高杜绝误滚，又让 125%/150% 非整数缩放下光标上下留白对称（误差 <= 1px）
+    // 上边距 round、下边距 floor：确保 inner_h >= 自然行高防误滚，且 125%/150% 下光标居中对称
     let pad_top = (INPUT_PAD_Y * scale).round() as i32;
     let pad_bot = (INPUT_PAD_Y * scale).floor() as i32;
     RECT {
@@ -583,7 +590,6 @@ fn render_edit() {
             let caret_col = if p.is_dark { p.accent_text } else { p.brand };
             rich.draw_d2d(ctx, caret_col);
 
-            // 底部极简快捷键提示行（低对比度辅助信息）
             let fmt_hint = gpu.fmt_meta_center();
             let mut hint_col = p.text_tertiary;
             hint_col.a *= 0.85;
@@ -642,7 +648,6 @@ fn enforce_text_limit_if_needed() {
         let Some(st) = guard.as_mut() else {
             return;
         };
-        // 中文输入法组词期间严禁回写文本打断预编辑
         if st.rich.is_ime_composing() {
             return;
         }
@@ -659,34 +664,24 @@ fn enforce_text_limit_if_needed() {
     });
 }
 
-fn install_external_dblclk_hook() {
+fn install_external_dblclk_hook() -> bool {
     uninstall_external_dblclk_hook();
     LAST_CLICK_MS.store(0, Ordering::Relaxed);
+    try_install_external_dblclk_hook()
+}
 
+fn try_install_external_dblclk_hook() -> bool {
+    if EDIT_HOOK_RAW.load(Ordering::Acquire) != 0 {
+        return true;
+    }
     unsafe {
-        let hmod = GetModuleHandleW(None).ok();
-        let mut hhk = SetWindowsHookExW(
-            WH_MOUSE_LL,
-            Some(edit_mouse_ll_proc),
-            hmod.map(Into::into),
-            0,
-        )
-        .ok();
-        if hhk.is_none() {
-            // 严格对齐 C# EditDialog 20ms 重试 1 次契约
-            thread::sleep(Duration::from_millis(20));
-            hhk = SetWindowsHookExW(
-                WH_MOUSE_LL,
-                Some(edit_mouse_ll_proc),
-                hmod.map(Into::into),
-                0,
-            )
-            .ok();
-        }
-        if let Some(h) = hhk {
-            EDIT_HOOK_RAW.store(h.0 as isize, Ordering::Relaxed);
+        let hmod = GetModuleHandleW(None).ok().map(Into::into);
+        if let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(edit_mouse_ll_proc), hmod, 0) {
+            EDIT_HOOK_RAW.store(h.0 as isize, Ordering::Release);
+            return true;
         }
     }
+    false
 }
 
 fn uninstall_external_dblclk_hook() {
@@ -722,7 +717,6 @@ unsafe extern "system" fn edit_mouse_ll_proc(
                 && (pt.x - px).abs() <= max_dx
                 && (pt.y - py).abs() <= max_dy
             {
-                // 排除规则 1：输入框外框物理矩形内部（保留双击选词）；规则 2 迁至 UI 主线程零阻塞判定
                 let in_input = pt.x >= INPUT_BOX_L.load(Ordering::Relaxed)
                     && pt.x <= INPUT_BOX_R.load(Ordering::Relaxed)
                     && pt.y >= INPUT_BOX_T.load(Ordering::Relaxed)
@@ -730,7 +724,7 @@ unsafe extern "system" fn edit_mouse_ll_proc(
 
                 if !in_input {
                     LAST_CLICK_MS.store(0, Ordering::Relaxed);
-                    // 提前写入短抑制窗，彻底吸收第 2 击残余 WM_LBUTTONDBLCLK/WM_LBUTTONUP，防止原地双击关窗后透传给底层待办窗重开新框
+                    // 提前写入 220ms 抑制窗，吸收第 2 击残余鼠标事件，防止关窗后透传给底层待办窗重开
                     mark_owner_input_suppressed(now);
                     unsafe {
                         let _ = PostMessageW(
@@ -752,16 +746,6 @@ unsafe extern "system" fn edit_mouse_ll_proc(
         None
     };
     unsafe { CallNextHookEx(hhk, ncode, wparam, lparam) }
-}
-
-fn ensure_class_registered() {
-    EDIT_REG.with(|flag| {
-        if *flag.borrow() {
-            return;
-        }
-        register_window_class(EDIT_CLASS, Some(edit_wnd_proc), true);
-        *flag.borrow_mut() = true;
-    });
 }
 
 unsafe extern "system" fn edit_wnd_proc(
@@ -805,7 +789,6 @@ unsafe extern "system" fn edit_wnd_proc(
                 x: wparam.0 as isize as i32,
                 y: lparam.0 as i32,
             };
-            // 在 UI 线程通过非阻塞 EnumThreadWindows 判定是否落在剪贴板/常用短语辅助浮窗内
             let aux = [
                 HWND(AUX_POPUP_1.load(Ordering::Relaxed) as *mut c_void),
                 HWND(AUX_POPUP_2.load(Ordering::Relaxed) as *mut c_void),
@@ -821,6 +804,29 @@ unsafe extern "system" fn edit_wnd_proc(
                 render_edit();
                 return LRESULT(0);
             }
+            if tid == TIMER_HOOK_RETRY {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_HOOK_RETRY);
+                }
+                if !try_install_external_dblclk_hook() {
+                    let next_delay = EDIT_STATE.with(|cell| {
+                        let Ok(mut guard) = cell.try_borrow_mut() else {
+                            return None;
+                        };
+                        let st = guard.as_mut()?;
+                        st.hook_retry_step = st.hook_retry_step.saturating_add(1);
+                        EDIT_HOOK_RETRY_DELAYS_MS
+                            .get(st.hook_retry_step as usize)
+                            .copied()
+                    });
+                    if let Some(delay) = next_delay {
+                        unsafe {
+                            let _ = SetTimer(Some(hwnd), TIMER_HOOK_RETRY, delay, None);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
             let handled = EDIT_STATE.with(|cell| {
                 cell.try_borrow_mut()
                     .ok()
@@ -834,13 +840,9 @@ unsafe extern "system" fn edit_wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u16;
-            let shift_down = unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
-            let ctrl_down =
-                unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
-            let win_down = unsafe {
-                ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0)
-                    || ((GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0)
-            };
+            let shift_down = is_vk_down(VK_SHIFT);
+            let ctrl_down = is_vk_down(VK_CONTROL);
+            let win_down = is_win_down();
 
             if vk == VK_ESCAPE.0 {
                 commit_and_close(false);
@@ -888,7 +890,7 @@ unsafe extern "system" fn edit_wnd_proc(
                     return false;
                 };
                 let _ = st.rich.handle_window_message(msg, wparam, lparam);
-                st.rich.take_text_changed() || st.rich.take_needs_redraw()
+                st.rich.take_needs_redraw()
             });
             if changed {
                 enforce_text_limit_if_needed();
@@ -938,15 +940,9 @@ unsafe extern "system" fn edit_wnd_proc(
                 sync_adaptive_height_outside_borrow();
             }
             render_edit();
-            if msg == WM_IME_SETCONTEXT {
-                let stripped = LPARAM(lparam.0 & !(0x8000_0000_u32 as isize));
-                return unsafe { DefWindowProcW(hwnd, msg, wparam, stripped) };
-            }
-            res.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+            finish_ime_message(hwnd, msg, wparam, lparam, res)
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let in_input_frame = EDIT_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
                     return false;
@@ -954,8 +950,8 @@ unsafe extern "system" fn edit_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return false;
                 };
-                let scale = st.dpi as f32 / 96.0;
-                let inside = st.input_frame_dip.contains(x_px / scale, y_px / scale);
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
+                let inside = st.input_frame_dip.contains(mx, my);
                 if inside {
                     let clamped = st.rich.clamp_client_lparam(lparam);
                     let _ = st.rich.handle_window_message(msg, wparam, clamped);
@@ -969,7 +965,6 @@ unsafe extern "system" fn edit_wnd_proc(
                 commit_and_close(true);
             } else {
                 begin_caption_drag_and_clamp(hwnd);
-                // 拖拽移动结束后刷新物理矩形原子坐标
                 EDIT_STATE.with(|cell| {
                     if let Ok(guard) = cell.try_borrow()
                         && let Some(st) = guard.as_ref()
@@ -1003,17 +998,14 @@ unsafe extern "system" fn edit_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return false;
                 };
-                let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (x_px, y_px) = lparam_point_px(lparam);
                 if msg == WM_MOUSEMOVE {
                     let _ = st.rich.update_cursor_at(x_px, y_px);
                 }
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
                 if msg == WM_KEYUP
                     || st.rich.has_capture()
-                    || st.input_frame_dip.contains(
-                        x_px as f32 / (st.dpi as f32 / 96.0),
-                        y_px as f32 / (st.dpi as f32 / 96.0),
-                    )
+                    || st.input_frame_dip.contains(mx, my)
                 {
                     let clamped = if msg == WM_KEYUP || msg == WM_MOUSEWHEEL {
                         lparam
@@ -1043,7 +1035,7 @@ unsafe extern "system" fn edit_wnd_proc(
                 let st = guard.as_mut()?;
                 st.dpi = new_dpi;
                 let scale = new_dpi as f32 / 96.0;
-                // 先更新 RichEdit 内部 DPI 与字体度量，再基于新 DPI 测量自然行高，防止错配截断
+                // 先更新 RichEdit 内部 DPI 与字体度量，再测量自然行高，防止错配截断
                 let approx_inner_px = compute_inner_rect_px(st.input_frame_dip, scale);
                 st.rich
                     .set_bounds_and_theme(approx_inner_px, new_dpi, st.palette.is_dark);
@@ -1097,6 +1089,7 @@ unsafe extern "system" fn edit_wnd_proc(
             EDIT_IS_OPEN.store(false, Ordering::Relaxed);
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_CARET_BLINK);
+                let _ = KillTimer(Some(hwnd), TIMER_HOOK_RETRY);
             }
             let leftover_cb = EDIT_STATE.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut()
@@ -1136,10 +1129,8 @@ mod tests {
         let now = unsafe { GetTickCount64() };
         mark_owner_input_suppressed(now);
         EDIT_IS_OPEN.store(false, Ordering::Release);
-        // 编辑窗刚关闭后仍处于 220ms 抑制窗口内，吞掉双击残余鼠标事件
         assert!(should_block_owner_input());
 
-        // 抑制窗口过期后恢复底层待办窗正常响应
         SUPPRESS_OWNER_UNTIL_MS.store(now.saturating_sub(1), Ordering::Release);
         assert!(!should_block_owner_input());
         SUPPRESS_OWNER_UNTIL_MS.store(0, Ordering::Release);

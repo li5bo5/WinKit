@@ -1,20 +1,18 @@
-//! 自绘系统托盘右键弹出菜单（与主窗口共享 `SharedGpu` + `WindowSurface` + `ThemePalette`，风格完全统一）。
-
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, HWND_TOPMOST,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -31,8 +29,8 @@ use crate::ui::widgets::{
     RectF, draw_hairline_separator_inset, draw_row_highlight_state, draw_text, draw_window_shell,
 };
 use crate::ui::windows::window_shell::{
-    apply_wm_dpichanged, paint_window, register_window_class, release_window_capture,
-    set_window_capture, track_mouse_leave,
+    apply_wm_dpichanged, is_screen_point_outside_window, lparam_point_dip, paint_window,
+    register_window_class, release_window_capture, set_window_capture, track_mouse_leave,
 };
 
 const TRAY_MENU_CLASS: PCWSTR = w!("WinKit_TrayContextMenu_v3");
@@ -47,7 +45,7 @@ fn menu_dimensions(gpu: &SharedGpu) -> (f32, f32, f32) {
     (menu_w, menu_h, item_h)
 }
 
-/// 托盘菜单刚弹出后的失焦保护期，免疫 Win11 任务栏右键焦点交接导致的瞬时 `WA_INACTIVE`。
+// 刚弹出后的失焦保护期，免疫 Win11 任务栏右键焦点交接导致的瞬时 WA_INACTIVE
 const INACTIVE_GRACE_MS: u64 = 280;
 
 const MENU_ITEMS: &[(&str, TrayMenuAction)] = &[
@@ -72,12 +70,12 @@ struct TrayMenuState {
     on_select: Option<Box<dyn FnOnce(TrayMenuAction)>>,
 }
 
+static TRAY_MENU_REG: Once = Once::new();
+
 thread_local! {
     static TRAY_MENU_STATE: RefCell<Option<TrayMenuState>> = const { RefCell::new(None) };
-    static TRAY_MENU_REG: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// 当前托盘右键菜单是否打开。
 pub fn is_tray_menu_open() -> bool {
     TRAY_MENU_STATE.with(|cell| cell.try_borrow().ok().is_some_and(|g| g.is_some()))
 }
@@ -106,7 +104,6 @@ fn compute_menu_popup_rect(
     (x, y, w_px, h_px)
 }
 
-/// 在当前鼠标位置弹出与主窗口视觉一致的自绘托盘右键菜单（用完即毁，外部点击 / 失焦自动收起）。
 pub fn show_tray_menu(
     gpu: Rc<SharedGpu>,
     palette: ThemePalette,
@@ -124,7 +121,9 @@ pub fn show_tray_menu(
     }
 
     close_tray_menu();
-    ensure_class_registered();
+    TRAY_MENU_REG.call_once(|| {
+        register_window_class(TRAY_MENU_CLASS, Some(tray_menu_wnd_proc), false);
+    });
 
     let (menu_w, menu_h, item_h) = menu_dimensions(&gpu);
     let mut cursor = POINT::default();
@@ -207,7 +206,6 @@ pub fn show_tray_menu(
     }
 }
 
-/// 处理全局鼠标点击外部事件（点击菜单矩形外立即收起关闭）。
 pub fn handle_tray_menu_global_mouse_down(screen_x: i32, screen_y: i32) {
     let should_close = TRAY_MENU_STATE.with(|cell| {
         let Ok(guard) = cell.try_borrow() else {
@@ -219,22 +217,13 @@ pub fn handle_tray_menu_global_mouse_down(screen_x: i32, screen_y: i32) {
         if st.opened_at.elapsed() < Duration::from_millis(80) {
             return false;
         }
-        let mut rc = RECT::default();
-        if unsafe { GetWindowRect(st.hwnd, &mut rc).is_ok() } {
-            !(screen_x >= rc.left
-                && screen_x <= rc.right
-                && screen_y >= rc.top
-                && screen_y <= rc.bottom)
-        } else {
-            false
-        }
+        is_screen_point_outside_window(st.hwnd, screen_x, screen_y)
     });
     if should_close {
         close_tray_menu();
     }
 }
 
-/// 刷新已打开托盘菜单的主题色板与全局字号尺寸。
 pub fn update_tray_menu_theme(palette: ThemePalette) {
     let info = TRAY_MENU_STATE.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut()
@@ -276,7 +265,6 @@ pub fn update_tray_menu_theme(palette: ThemePalette) {
     }
 }
 
-/// 主动关闭并销毁当前托盘菜单。
 pub fn close_tray_menu() {
     let hwnd = TRAY_MENU_STATE.with(|cell| {
         cell.try_borrow()
@@ -374,16 +362,6 @@ fn trigger_item_and_close(idx: usize) {
     }
 }
 
-fn ensure_class_registered() {
-    TRAY_MENU_REG.with(|flag| {
-        if *flag.borrow() {
-            return;
-        }
-        register_window_class(TRAY_MENU_CLASS, Some(tray_menu_wnd_proc), false);
-        *flag.borrow_mut() = true;
-    });
-}
-
 unsafe extern "system" fn tray_menu_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -469,9 +447,7 @@ unsafe extern "system" fn tray_menu_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return false;
                 };
-                let scale = st.dpi as f32 / 96.0;
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
                 let next = hit_test_item(st, mx, my);
                 if next != st.hovered_idx {
                     st.hovered_idx = next;
@@ -504,9 +480,7 @@ unsafe extern "system" fn tray_menu_wnd_proc(
                 let Some(st) = guard.as_mut() else {
                     return false;
                 };
-                let scale = st.dpi as f32 / 96.0;
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
                 if let Some(idx) = hit_test_item(st, mx, my) {
                     st.hovered_idx = Some(idx);
                     st.pressed_idx = Some(idx);
@@ -532,9 +506,7 @@ unsafe extern "system" fn tray_menu_wnd_proc(
                 let Some(prev) = st.pressed_idx.take() else {
                     return (false, None);
                 };
-                let scale = st.dpi as f32 / 96.0;
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let (mx, my) = lparam_point_dip(lparam, st.dpi);
                 let hit = hit_test_item(st, mx, my);
                 (true, (hit == Some(prev)).then_some(prev))
             });
@@ -567,12 +539,8 @@ unsafe extern "system" fn tray_menu_wnd_proc(
                     .and_then(|g| g.as_ref().map(|st| (st.menu_w, st.menu_h)))
             });
             if let Some((mw, mh)) = cur_sz
-                && let Some((new_dpi, _, _)) =
-                    apply_wm_dpichanged(hwnd, wparam, lparam, Some((mw, mh)))
+                && let Some((new_dpi, pw, ph)) = apply_wm_dpichanged(hwnd, wparam, lparam, mw, mh)
             {
-                let scale = new_dpi as f32 / 96.0;
-                let pw = (mw * scale).round().max(1.0) as u32;
-                let ph = (mh * scale).round().max(1.0) as u32;
                 TRAY_MENU_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(st) = guard.as_mut()

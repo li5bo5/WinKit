@@ -8,7 +8,6 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
 
-    // 仅在 Windows 目标平台编译并嵌入 Win32 资源
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -28,7 +27,6 @@ fn main() {
     let version_commas = format!("{major},{minor},{patch},0");
     let version_dots = format!("{major}.{minor}.{patch}.0");
 
-    // 1. 生成 PerMonitorV2 应用程序清单
     let app_manifest_path = out_dir.join("winkit.manifest");
     let app_manifest_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -58,7 +56,6 @@ fn main() {
     );
     fs::write(&app_manifest_path, app_manifest_xml.as_bytes()).expect("写入 winkit.manifest 失败");
 
-    // 2. 生成零头文件依赖的 UTF-16LE 资源脚本（主图标 ID=1、PerMonitorV2 清单、版本信息）
     let rc_path = out_dir.join("winkit.rc");
     let res_path = out_dir.join("winkit.res");
     let ico_rc = escape_rc_path(&ico_path);
@@ -100,7 +97,6 @@ END
     );
     write_utf16le_with_bom(&rc_path, &rc_script);
 
-    // 3. 调用 Windows SDK rc.exe 编译为 .res 并向二进制链接阶段注入
     let rc_exe = find_rc_exe().expect("未在 PATH 或 Windows SDK 中找到 rc.exe");
     let status = Command::new(&rc_exe)
         .arg("/nologo")
@@ -142,7 +138,6 @@ fn write_utf16le_with_bom(path: &Path, text: &str) {
 }
 
 fn find_rc_exe() -> Option<PathBuf> {
-    // 优先尝试 PATH 中的 rc.exe
     if let Ok(path_var) = env::var("PATH") {
         for dir in env::split_paths(&path_var) {
             let candidate = dir.join("rc.exe");
@@ -158,7 +153,6 @@ fn find_rc_exe() -> Option<PathBuf> {
         _ => "x64",
     };
 
-    // 扫描 Windows Kits 10 SDK 目录（按版本号字符串降序取最新）
     let mut sdk_roots = Vec::new();
     if let Ok(sdk_dir) = env::var("WindowsSdkDir") {
         sdk_roots.push(PathBuf::from(sdk_dir).join("bin"));

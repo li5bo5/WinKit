@@ -12,25 +12,12 @@ use serde::de::DeserializeOwned;
 use crate::domain::breadcrumbs::parse_session_diag_bytes;
 use crate::domain::model::AppSettings;
 
-/// 读熔断原因分类。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReadFaultKind {
-    /// 文件包含非空行但全部 JSON 解析失败。
-    AllLinesCorrupted,
-    /// 文件读取发生 IO 或占用异常。
-    IoError,
-}
-
-/// JSONL 加载结果报告。
 #[derive(Debug)]
 pub struct LoadReport<T> {
     pub items: Vec<T>,
     pub corrupted_count: usize,
-    pub recovered_with_backup: bool,
-    pub fault: Option<ReadFaultKind>,
 }
 
-/// 剥离首行可选 UTF-8 BOM 并逐行反序列化 JSONL 内容，返回 `(有效项, 损坏行数)`。
 fn parse_jsonl_lines<T: DeserializeOwned>(raw_text: &str) -> (Vec<T>, usize) {
     let mut items = Vec::new();
     let mut corrupted_count = 0usize;
@@ -52,9 +39,6 @@ fn parse_jsonl_lines<T: DeserializeOwned>(raw_text: &str) -> (Vec<T>, usize) {
     (items, corrupted_count)
 }
 
-/// 原子写盘 + 逐行容错 + `.corrupt.bak` 自愈 + 熔断保护的 JSONL 存储引擎。
-///
-/// 严格对齐 C# `Common/JsonLinesStorage.cs`。
 #[derive(Debug)]
 pub struct JsonLinesStorage<T> {
     file_path: PathBuf,
@@ -92,7 +76,6 @@ where
         self.has_read_fault.store(true, Ordering::Release);
     }
 
-    /// 逐行容错加载；仅当明确返回 `ErrorKind::NotFound` 时创建空文件，权限/占用等 IO 错误一律进入熔断。
     pub fn load(&self) -> LoadReport<T> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -106,46 +89,30 @@ where
                 return LoadReport {
                     items: Vec::new(),
                     corrupted_count: 0,
-                    recovered_with_backup: false,
-                    fault: None,
                 };
             }
             Err(_) => {
                 if self.enable_fault_protection {
                     self.mark_read_fault();
-                    return LoadReport {
-                        items: Vec::new(),
-                        corrupted_count: 0,
-                        recovered_with_backup: false,
-                        fault: Some(ReadFaultKind::IoError),
-                    };
                 }
                 return LoadReport {
                     items: Vec::new(),
                     corrupted_count: 0,
-                    recovered_with_backup: false,
-                    fault: None,
                 };
             }
         };
 
         let (items, corrupted_count) = parse_jsonl_lines::<T>(&raw_text);
 
-        let mut recovered_with_backup = false;
-        let mut fault = None;
-
         if self.enable_fault_protection && corrupted_count > 0 {
             if items.is_empty() {
-                // 条件 B：全行损坏触发读熔断，禁止后续保存覆写原文件
                 self.mark_read_fault();
-                fault = Some(ReadFaultKind::AllLinesCorrupted);
             } else {
-                // 条件 A：部分行损坏，保留 .corrupt.bak 备份并自愈返回有效条目
                 let mut bak_os = self.file_path.as_os_str().to_os_string();
                 bak_os.push(".corrupt.bak");
                 let bak_path = PathBuf::from(bak_os);
-                if fs::copy(&self.file_path, &bak_path).is_ok() {
-                    recovered_with_backup = true;
+                if fs::copy(&self.file_path, &bak_path).is_err() {
+                    self.mark_read_fault();
                 }
             }
         }
@@ -153,12 +120,9 @@ where
         LoadReport {
             items,
             corrupted_count,
-            recovered_with_backup,
-            fault,
         }
     }
 
-    /// 原子写盘（写 `.tmp` 后替换目标文件，熔断态下直接短路拒绝写入）。
     pub fn save(&self, items: &[T]) -> io::Result<()> {
         if self.has_read_fault() {
             return Ok(());
@@ -185,13 +149,11 @@ where
             atomic_replace(&self.tmp_file_path, &self.file_path)
         })();
 
-        // 清理可能残留的 .tmp 临时文件
         let _ = fs::remove_file(&self.tmp_file_path);
         write_res
     }
 }
 
-/// 原子替换目标文件（Windows 上通过 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 原子覆盖）。
 fn atomic_replace(tmp_path: &Path, target_path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -227,14 +189,12 @@ fn atomic_replace(tmp_path: &Path, target_path: &Path) -> io::Result<()> {
     }
 }
 
-/// 检查并恢复上次非正常退出残留的 `.session.diag`，恢复后立即删除原文件（存储层磁盘 IO）。
 pub fn recover_and_remove_session_diag(session_diag_path: &Path) -> Option<String> {
     let raw = fs::read(session_diag_path).ok()?;
     let _ = fs::remove_file(session_diag_path);
     parse_session_diag_bytes(&raw)
 }
 
-/// 向 `crash.log` 追加内容；若写入前主文件大小超过 `max_bytes`，先原子轮转覆盖为 `crash.old.log`。
 pub fn append_crash_log_with_rotation(
     crash_log_path: &Path,
     old_crash_log_path: &Path,
@@ -265,10 +225,6 @@ struct DebouncedState<T> {
     shutdown: bool,
 }
 
-/// 支持高频防抖合并与 `flush()` 立即同步落盘的 JSONL 存储封装。
-///
-/// 使用单惰性常驻防抖工作线程 + 统一 `write_lock` 串行化异步落盘与 `save_sync`/`flush`，
-/// 避免高频创建线程，并彻底消除旧快照乱序覆写新数据的竞态。
 pub struct DebouncedJsonLinesStorage<T>
 where
     T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
@@ -342,7 +298,7 @@ where
                     }
                 }
 
-                // 严格按 write_lock -> state 顺序获取快照并落盘，确保绝不乱序覆盖 save_sync/flush
+                // 严格按 write_lock -> state 顺序获取快照并落盘，避免乱序覆盖 save_sync/flush
                 let _io_guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let snapshot = {
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -385,7 +341,6 @@ where
         res
     }
 
-    /// 入队异步防抖写盘；重复调用自动覆盖旧快照并重新计时。
     pub fn queue_save(&self, items: Vec<T>, debounce_ms: u64) {
         if self.disposed.load(Ordering::Acquire) || self.inner.has_read_fault() {
             return;
@@ -401,7 +356,6 @@ where
         cvar.notify_all();
     }
 
-    /// 取消挂起定时器并立即将最新待写快照同步落盘。
     pub fn flush(&self) -> io::Result<()> {
         let _io_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (lock, cvar) = &*self.state;
@@ -444,7 +398,6 @@ where
     }
 }
 
-/// 统一配置文件管理器（对齐 C# `Common/SettingsManager.cs`：支持旧版 `settings.json` 迁移与读熔断）。
 pub struct SettingsStore {
     settings_jsonl_path: PathBuf,
     legacy_json_path: PathBuf,
@@ -467,40 +420,45 @@ impl SettingsStore {
         self.storage.has_read_fault()
     }
 
-    /// 加载配置：优先 `settings.jsonl`（权限/占用异常严格进入熔断），其次迁移旧版 `settings.json`（保留旧文件），均无则落盘默认配置。
-    pub fn load(&self) -> (AppSettings, Option<ReadFaultKind>) {
+    pub fn load(&self) -> AppSettings {
+        // 先判断 settings.jsonl 是否已存在，防止 0 字节空文件穿透复活旧版 settings.json
+        let jsonl_exists = self.settings_jsonl_path.exists();
         match fs::read_to_string(&self.settings_jsonl_path) {
             Ok(raw) => {
                 let (items, corrupted) = parse_jsonl_lines::<AppSettings>(&raw);
                 if let Some(first) = items.into_iter().next() {
-                    return (first, None);
+                    return first;
                 }
                 if corrupted > 0 {
+                    let mut bak_os = self.settings_jsonl_path.as_os_str().to_os_string();
+                    bak_os.push(".corrupt.bak");
+                    let _ = fs::copy(&self.settings_jsonl_path, PathBuf::from(bak_os));
                     self.storage.mark_read_fault();
-                    return (AppSettings::default(), Some(ReadFaultKind::AllLinesCorrupted));
+                    return AppSettings::default();
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(_) => {
                 self.storage.mark_read_fault();
-                return (AppSettings::default(), Some(ReadFaultKind::IoError));
+                return AppSettings::default();
             }
         }
 
-        // settings.jsonl 不存在或仅含空行：检查旧版 Data/settings.json 迁移（不删除旧文件）
-        if let Ok(raw) = fs::read_to_string(&self.legacy_json_path)
-            && let Ok(parsed) = serde_json::from_str::<AppSettings>(raw.trim_start_matches('\u{feff}'))
+        if !jsonl_exists
+            && let Ok(raw) = fs::read_to_string(&self.legacy_json_path)
+            && let Ok(parsed) =
+                serde_json::from_str::<AppSettings>(raw.trim_start_matches('\u{feff}'))
         {
             let _ = self.save(&parsed);
-            return (parsed, None);
+            return parsed;
         }
 
         let defaults = AppSettings::default();
         let _ = self.save(&defaults);
-        (defaults, None)
+        defaults
     }
 
-    /// 纯只读加载配置（供第二实例提示窗读取主题等，绝不创建目录或写盘，避免与主实例竞态）。
+    // 供第二实例只读加载，严禁建目录或写盘以防与主实例竞态
     pub fn load_readonly(&self) -> AppSettings {
         if let Ok(raw) = fs::read_to_string(&self.settings_jsonl_path) {
             let (items, _) = parse_jsonl_lines::<AppSettings>(&raw);
@@ -517,7 +475,6 @@ impl SettingsStore {
         AppSettings::default()
     }
 
-    /// 0ms 同步原子写盘 `settings.jsonl`（熔断态自动拒绝覆写）。
     pub fn save(&self, settings: &AppSettings) -> io::Result<()> {
         self.storage.save(std::slice::from_ref(settings))
     }
@@ -563,7 +520,6 @@ mod tests {
         assert_eq!(r1.items.len(), 1);
         assert_eq!(r1.items[0].title, "有效待办");
         assert_eq!(r1.corrupted_count, 1);
-        assert!(r1.recovered_with_backup);
         assert!(!store.has_read_fault());
         assert!(dir.join("todos.jsonl.corrupt.bak").is_file());
 
@@ -585,23 +541,21 @@ mod tests {
         let store = JsonLinesStorage::<TodoItem>::new(&path, true);
         let report = store.load();
         assert!(report.items.is_empty());
-        assert_eq!(report.fault, Some(ReadFaultKind::AllLinesCorrupted));
+        assert_eq!(report.corrupted_count, 2);
         assert!(store.has_read_fault());
 
         store.save(&[]).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
 
-        // 目录路径冒充文件路径模拟非 NotFound IO 读取异常，必须触发 IoError 熔断且绝不覆写
         let io_dir_path = dir.join("locked_as_dir");
         fs::create_dir_all(&io_dir_path).unwrap();
         let io_store = JsonLinesStorage::<TodoItem>::new(&io_dir_path, true);
         let io_report = io_store.load();
-        assert_eq!(io_report.fault, Some(ReadFaultKind::IoError));
+        assert!(io_report.items.is_empty());
         assert!(io_store.has_read_fault());
 
         let settings_io = SettingsStore::new(&io_dir_path, dir.join("settings.json"));
-        let (_, sfault) = settings_io.load();
-        assert_eq!(sfault, Some(ReadFaultKind::IoError));
+        let _ = settings_io.load();
         assert!(settings_io.has_read_fault());
 
         let _ = fs::remove_dir_all(&dir);
@@ -617,8 +571,8 @@ mod tests {
         fs::write(&old_json_path, legacy).unwrap();
 
         let mgr = SettingsStore::new(&jsonl_path, &old_json_path);
-        let (loaded, fault) = mgr.load();
-        assert!(fault.is_none());
+        let loaded = mgr.load();
+        assert!(!mgr.has_read_fault());
         assert_eq!(loaded.theme_mode, "Dark");
         assert_eq!(loaded.window_opacity, 80);
         assert_eq!(loaded.hotkey_todo_top_toggle, "Alt+T");
@@ -627,6 +581,33 @@ mod tests {
         assert!(old_json_path.is_file(), "迁移不得删除旧 settings.json");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_settings_jsonl_does_not_revive_legacy_json_and_corrupt_creates_backup() {
+        let dir = make_temp_dir("empty_settings_no_legacy");
+        let jsonl_path = dir.join("settings.jsonl");
+        let old_json_path = dir.join("settings.json");
+
+        fs::write(&jsonl_path, "").unwrap();
+        fs::write(&old_json_path, r#"{"ThemeMode":"Dark","WindowOpacity":60}"#).unwrap();
+
+        let mgr = SettingsStore::new(&jsonl_path, &old_json_path);
+        let loaded = mgr.load();
+        assert!(!mgr.has_read_fault());
+        assert_eq!(loaded.theme_mode, AppSettings::default().theme_mode);
+        assert_eq!(loaded.window_opacity, AppSettings::default().window_opacity);
+
+        let dir2 = make_temp_dir("corrupt_settings_bak");
+        let bad_jsonl = dir2.join("settings.jsonl");
+        fs::write(&bad_jsonl, "{BAD_JSON\r\n").unwrap();
+        let mgr2 = SettingsStore::new(&bad_jsonl, dir2.join("settings.json"));
+        let _ = mgr2.load();
+        assert!(mgr2.has_read_fault());
+        assert!(dir2.join("settings.jsonl.corrupt.bak").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 
     #[test]
@@ -717,7 +698,9 @@ mod tests {
 
         let mut ring = BreadcrumbRing::new("2026-11-27 10:00:00.000", 888, "3.0.0");
         ring.push("10:00:02.500", 3, "Clipboard", "捕获新文本 (Len=12)");
-        let buf = ring.serialize_session_buffer("2026-11-27 10:00:02.500");
+        let payload = ring.format_session_payload("2026-11-27 10:00:02.500");
+        let mut buf = vec![0u8; 16384];
+        buf[..payload.len()].copy_from_slice(payload.as_bytes());
         fs::write(&diag_path, buf).unwrap();
 
         let recovered = recover_and_remove_session_diag(&diag_path).expect("应成功恢复会话内容");

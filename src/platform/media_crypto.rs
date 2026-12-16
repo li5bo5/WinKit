@@ -1,5 +1,3 @@
-//! 原生 WIC 图像编解码/54px 双三次缩放与 CNG BCrypt SHA-256 哈希、四阶段图片缓存清理工具。
-
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,19 +37,14 @@ use crate::domain::model::{ClipboardItem, new_uuid_n};
 use crate::platform::win_layer::{encode_wide_nul, now_epoch_secs, now_iso8601_local};
 use crate::storage::paths::AppPaths;
 
-/// 单张图片 PNG 落盘上限（5 MB，对齐 C# `ImageProcessingService.MaxImageFileSizeBytes`）。
 pub const MAX_IMAGE_FILE_SIZE_BYTES: usize = 5 * 1024 * 1024;
 
-/// 剪贴板图片缩略图固定高度（54px，对齐 C# `ImageProcessingService.ThumbnailHeight`）。
 pub const THUMBNAIL_HEIGHT: u32 = 54;
 
-/// 安全允许的最大图像单边像素尺寸（防止畸形大尺寸整数溢出与 OOM）。
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 
-/// 单张图像允许的最大总像素数（6400 万像素，覆盖 8K 与长截图同时阻断 GiB 级分配峰值）。
 pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 
-/// 校验图像宽高是否在安全范围内（非零、单边 `<= 16384` 且总像素 `<= 6400 万`）。
 #[inline]
 pub fn is_image_dimensions_allowed(width: u32, height: u32) -> bool {
     width > 0
@@ -61,7 +54,6 @@ pub fn is_image_dimensions_allowed(width: u32, height: u32) -> bool {
         && (width as u64) * (height as u64) <= MAX_IMAGE_PIXELS
 }
 
-/// 校验 BGRA 缓冲尺寸并安全计算 `stride`，防止溢出或越界传入 WIC。
 fn validate_bgra_layout(bgra: &[u8], width: u32, height: u32) -> Result<u32> {
     if !is_image_dimensions_allowed(width, height) {
         return Err(Error::from(E_INVALIDARG));
@@ -76,7 +68,6 @@ fn validate_bgra_layout(bgra: &[u8], width: u32, height: u32) -> Result<u32> {
     Ok(stride)
 }
 
-/// 使用 Windows CNG BCrypt 计算 SHA-256 并返回 64 位大写 HEX（与 C# `Convert.ToHexString` 一致）。
 pub fn compute_sha256_upper_hex(data: &[u8]) -> Result<String> {
     unsafe {
         let mut alg = BCRYPT_ALG_HANDLE::default();
@@ -102,7 +93,6 @@ pub fn compute_sha256_upper_hex(data: &[u8]) -> Result<String> {
     }
 }
 
-/// 线程级 COM RAII 初始化守卫（安全兼容后台未初始化线程、已初始化 STA 线程与 MTA 线程）。
 struct ComInitGuard {
     should_uninit: bool,
 }
@@ -130,7 +120,6 @@ fn create_wic_factory() -> Result<IWICImagingFactory> {
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
 }
 
-/// 将 32bpp BGRA 像素编码为内存 PNG 字节流。
 pub fn encode_bgra_to_png_bytes(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let stride = validate_bgra_layout(bgra, width, height)?;
     let _com = ComInitGuard::enter();
@@ -147,7 +136,6 @@ pub fn encode_bgra_to_png_bytes(bgra: &[u8], width: u32, height: u32) -> Result<
     }
 }
 
-/// 使用 WIC 将任意源图双三次等比缩放至高度精确 `54px` 并编码为 PNG 字节流。
 pub fn scale_bgra_to_54px_png_bytes(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let stride = validate_bgra_layout(bgra, width, height)?;
     let _com = ComInitGuard::enter();
@@ -221,7 +209,6 @@ unsafe fn encode_wic_source_to_png(
     }
 }
 
-/// 将内存 32bpp BGRA 位图编码为 PNG（超 5MB 拒收）、生成 `54px` 缩略图并持久化落盘。
 pub fn process_and_save_bgra_image(
     paths: &AppPaths,
     bgra: &[u8],
@@ -272,7 +259,6 @@ pub fn process_and_save_bgra_image(
     )))
 }
 
-/// 单帧批量通过共享 `IWICImagingFactory` 将磁盘 PNG 缩略图加载为 Direct2D 预乘 Alpha `ID2D1Bitmap1` 纹理。
 pub fn load_png_batch_as_d2d_bitmaps(
     d2d_ctx: &ID2D1DeviceContext,
     requests: &[(String, PathBuf)],
@@ -343,7 +329,6 @@ fn load_png_with_wic(
     }
 }
 
-/// 将磁盘 PNG 解码为标准 `CF_DIB`（`BITMAPINFOHEADER` + bottom-up 32bpp BGRA）字节流（单缓冲原地上下翻转，消除双倍内存峰值）。
 pub fn decode_png_to_cf_dib_bytes(path: &Path) -> Option<Vec<u8>> {
     if !path.is_file() {
         return None;
@@ -387,7 +372,7 @@ pub fn decode_png_to_cf_dib_bytes(path: &Path) -> Option<Vec<u8>> {
         let hdr = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: bi_width,
-            biHeight: bi_height, // 正高度 = bottom-up
+            biHeight: bi_height,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -417,7 +402,6 @@ pub fn decode_png_to_cf_dib_bytes(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
-/// 安全删除剪贴板图片条目在当前 `Data/clipboard/` 目录下关联的原图与缩略图磁盘文件。
 pub fn safe_delete_item_files(paths: &AppPaths, item: &ClipboardItem) {
     if let Some(p) = item.image_path.as_deref()
         && let Some(resolved) = paths.resolve_clipboard_image_path(p)
@@ -431,7 +415,6 @@ pub fn safe_delete_item_files(paths: &AppPaths, item: &ClipboardItem) {
     }
 }
 
-/// 执行阶段 4 孤立 PNG 缓存文件物理清理（按文件名定位当前 `Data/clipboard/` 目录，兼容整个文件夹迁移并严守 3 分钟宽限期）。
 pub fn cleanup_orphan_png_files(paths: &AppPaths, live_items: &[ClipboardItem]) -> usize {
     let mut refs: HashSet<String> = HashSet::new();
     for item in live_items {
@@ -534,7 +517,6 @@ mod tests {
         assert_eq!(out_w, 108);
 
         assert_eq!(MAX_IMAGE_FILE_SIZE_BYTES, 5 * 1024 * 1024);
-        // 超大宽高或越界切片必须被安全拒绝而非溢出崩溃
         assert!(encode_bgra_to_png_bytes(&[], 20_000, 10).is_err());
         assert!(encode_bgra_to_png_bytes(&[0u8; 4], 10, 10).is_err());
     }
@@ -571,14 +553,12 @@ mod tests {
 
     #[test]
     fn in_place_cf_dib_row_flip_preserves_exact_odd_and_even_rows_and_enforces_pixel_cap() {
-        assert!(is_image_dimensions_allowed(8000, 8000)); // 64 MP 边界允许
-        assert!(!is_image_dimensions_allowed(8001, 8000)); // 超 64 MP 拒绝
-        assert!(!is_image_dimensions_allowed(16_384, 16_384)); // 268 MP 拒绝
+        assert!(is_image_dimensions_allowed(8000, 8000));
+        assert!(!is_image_dimensions_allowed(8001, 8000));
+        assert!(!is_image_dimensions_allowed(16_384, 16_384));
 
-        // 验证奇数高度（3 行）PNG -> bottom-up CF_DIB 翻转顺序精确无误
         let w = 2u32;
         let h = 3u32;
-        // top-down 行 0=10, 行 1=20, 行 2=30
         let mut bgra = Vec::new();
         for row_val in [10u8, 20u8, 30u8] {
             for _ in 0..w {
@@ -597,7 +577,6 @@ mod tests {
         let hdr_len = size_of::<BITMAPINFOHEADER>();
         let pixels = &dib[hdr_len..];
         let row_bytes = (w * 4) as usize;
-        // bottom-up 第 0 行应为原底行(30)，第 1 行仍为中间行(20)，第 2 行应为原顶行(10)
         assert_eq!(pixels[0], 30);
         assert_eq!(pixels[row_bytes], 20);
         assert_eq!(pixels[row_bytes * 2], 10);

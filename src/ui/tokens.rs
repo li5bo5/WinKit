@@ -1,21 +1,16 @@
-//! 工单 03 / 05 冻结视觉 Token、6 枚圆头细线矢量图标与 120Hz 微动效阻尼曲线。
-
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1DeviceContext, ID2D1StrokeStyle,
 };
 use windows_numerics::Vector2;
 
-/// 全局左右严格对称边距（16 DIP）。
 pub const H_PAD: f32 = 16.0;
 
-/// 冻结圆角层级（DIP）。
 pub const RADIUS_WINDOW: f32 = 10.0;
 pub const RADIUS_CARD: f32 = 8.0;
 pub const RADIUS_CONTROL: f32 = 6.0;
 pub const RADIUS_MINI_BTN: f32 = 4.5;
 
-/// 120Hz 指数阻尼微动效追踪器（收敛后自动归静以便 `KillTimer` 达成 0% CPU）。
 #[derive(Debug, Clone, Copy)]
 pub struct SpringTrack {
     pub current: f32,
@@ -41,7 +36,6 @@ impl SpringTrack {
         self.target = value;
     }
 
-    /// 推进 `dt_sec` 秒，返回是否仍在动画中。
     pub fn step(&mut self, dt_sec: f32) -> bool {
         let diff = self.target - self.current;
         if diff.abs() <= 0.25 {
@@ -58,7 +52,6 @@ impl SpringTrack {
     }
 }
 
-/// 绘制矢量图标 1：`＋`（新建待办）。
 pub fn draw_icon_plus(
     ctx: &ID2D1DeviceContext,
     stroke: &ID2D1StrokeStyle,
@@ -88,7 +81,6 @@ pub fn draw_icon_plus(
     }
 }
 
-/// 绘制矢量图标 2：`📌`（置顶图钉；`active = true` 竖直高亮，`false` 45° 倾斜常规态）。
 pub fn draw_icon_pin(
     ctx: &ID2D1DeviceContext,
     stroke: &ID2D1StrokeStyle,
@@ -102,7 +94,6 @@ pub fn draw_icon_pin(
             return;
         };
         if active {
-            // 竖直钉入态
             ctx.DrawLine(
                 Vector2 { X: cx - 3.5, Y: cy - 4.0 },
                 Vector2 { X: cx + 3.5, Y: cy - 4.0 },
@@ -139,7 +130,6 @@ pub fn draw_icon_pin(
                 stroke,
             );
         } else {
-            // 45° 倾斜常规态
             ctx.DrawLine(
                 Vector2 { X: cx + 0.5, Y: cy - 4.6 },
                 Vector2 { X: cx + 4.6, Y: cy - 0.5 },
@@ -179,7 +169,6 @@ pub fn draw_icon_pin(
     }
 }
 
-/// 绘制矢量图标 3：`⊙/◉`（穿透靶心；`active = true` 实心点激活）。
 pub fn draw_icon_passthrough(
     ctx: &ID2D1DeviceContext,
     stroke: &ID2D1StrokeStyle,
@@ -208,7 +197,6 @@ pub fn draw_icon_passthrough(
     }
 }
 
-/// 绘制矢量图标 4：`✕`（关闭 / 删除）。
 pub fn draw_icon_close(
     ctx: &ID2D1DeviceContext,
     stroke: &ID2D1StrokeStyle,
@@ -238,7 +226,6 @@ pub fn draw_icon_close(
     }
 }
 
-/// 绘制矢量图标 5：`✎`（铅笔编辑）。
 pub fn draw_icon_edit(
     ctx: &ID2D1DeviceContext,
     stroke: &ID2D1StrokeStyle,
@@ -250,7 +237,6 @@ pub fn draw_icon_edit(
         let Ok(brush) = ctx.CreateSolidColorBrush(&color, None) else {
             return;
         };
-        // 简洁 45° 铅笔轮廓
         ctx.DrawLine(
             Vector2 { X: cx - 3.6, Y: cy + 3.6 },
             Vector2 { X: cx + 2.8, Y: cy - 2.8 },
@@ -275,7 +261,6 @@ pub fn draw_icon_edit(
     }
 }
 
-/// 绘制矢量图标 6：`⟲`（回收站逆时针还原弧箭）。
 pub fn draw_icon_restore(
     ctx: &ID2D1DeviceContext,
     stroke: &ID2D1StrokeStyle,
@@ -293,7 +278,6 @@ pub fn draw_icon_restore(
             radiusY: 4.2,
         };
         ctx.DrawEllipse(&circle, &brush, 1.35, stroke);
-        // 左上角箭头指示逆时针还原
         ctx.DrawLine(
             Vector2 { X: cx - 4.6, Y: cy - 0.8 },
             Vector2 { X: cx - 2.2, Y: cy - 3.4 },
@@ -311,7 +295,6 @@ pub fn draw_icon_restore(
     }
 }
 
-/// 绘制矢量图标 7：`⌄ / ⌃`（下拉框圆头细线折角箭头；`up = true` 展开朝上，`false` 收起朝下）。
 pub fn draw_icon_chevron(
     ctx: &ID2D1DeviceContext,
     stroke: &ID2D1StrokeStyle,
@@ -348,7 +331,6 @@ pub fn draw_icon_chevron(
     }
 }
 
-/// 绘制矢量图标 8：搜索放大镜（用于剪贴板搜索框左侧引导）。
 pub fn draw_icon_search(
     ctx: &ID2D1DeviceContext,
     stroke: &ID2D1StrokeStyle,
@@ -385,7 +367,6 @@ pub fn draw_icon_search(
     }
 }
 
-/// 绘制矢量图标 9：光学居中微对钩（用于待办圆环勾选态与悬停预览）。
 pub fn draw_icon_check(
     ctx: &ID2D1DeviceContext,
     stroke: &ID2D1StrokeStyle,
@@ -416,7 +397,6 @@ pub fn draw_icon_check(
     }
 }
 
-/// 列表空状态极简线框徽标类型（纯 Direct2D 几何实时绘制，零资源体积）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmptyGlyph {
     Todo,
@@ -425,7 +405,6 @@ pub enum EmptyGlyph {
     Phrase,
 }
 
-/// 绘制约 `24×24 DIP` 的低干扰原生线框空状态徽标。
 pub fn draw_empty_glyph(
     ctx: &ID2D1DeviceContext,
     stroke: &ID2D1StrokeStyle,

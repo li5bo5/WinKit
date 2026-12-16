@@ -1,39 +1,36 @@
-//! 全局低级键盘/鼠标钩子服务（`WH_KEYBOARD_LL` / `WH_MOUSE_LL`）、40ms 中文输入态检测链与按需释放 `Ctrl+V` 模拟。
-
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::thread;
-use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::Ime::{
     IME_CMODE_NATIVE, ImmGetContext, ImmGetConversionStatus, ImmGetDefaultIMEWnd,
     ImmGetOpenStatus, ImmReleaseContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE,
     VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU,
     VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_UP, VK_V, keybd_event,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
+    CallNextHookEx, EVENT_SYSTEM_FOREGROUND, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
     GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSLLHOOKSTRUCT, PostMessageW,
     SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_IME_CONTROL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_IME_CONTROL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::domain::hotkey::{
     DoubleVAction, DoubleVStateMachine, HotkeyDescriptor, VK_V as HK_VK_V,
     parse_quick_phrase_trigger_vk, vk_to_name,
 };
-use crate::platform::win_layer::is_explorer_renaming;
+use crate::platform::win_layer::{is_desktop_class_window, is_explorer_renaming};
 
-// 钩子投递至主调度 HWND 的异步应用消息
 pub const WM_APP_HOTKEY_TODO: u32 = WM_APP + 101;
 pub const WM_APP_HOTKEY_CLIPBOARD: u32 = WM_APP + 102;
 pub const WM_APP_HOTKEY_ESC: u32 = WM_APP + 103;
@@ -42,8 +39,9 @@ pub const WM_APP_KEY_CAPTURED: u32 = WM_APP + 105;
 pub const WM_APP_NOACTIVATE_NAV: u32 = WM_APP + 106;
 pub const WM_APP_GLOBAL_MOUSE_DOWN: u32 = WM_APP + 108;
 pub const WM_APP_NOACTIVATE_LOST: u32 = WM_APP + 109;
+pub const WM_APP_DESKTOP_FOREGROUND: u32 = WM_APP + 112;
+pub const WM_APP_WIN_D_DETECTED: u32 = WM_APP + 113;
 
-// 修饰键位掩码（用于 WM_APP_KEY_CAPTURED lparam）
 pub const MOD_MASK_WIN: isize = 1 << 0;
 pub const MOD_MASK_CTRL: isize = 1 << 1;
 pub const MOD_MASK_ALT: isize = 1 << 2;
@@ -56,9 +54,9 @@ const IME_QUERY_TIMEOUT_MS: u32 = 40;
 static DISPATCH_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static KB_HOOK_RAW: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_HOOK_RAW: AtomicIsize = AtomicIsize::new(0);
+static FG_EVENT_HOOK_RAW: AtomicIsize = AtomicIsize::new(0);
 static SELF_PID: AtomicU32 = AtomicU32::new(0);
 
-// 钩子热路径无锁原子配置快照
 static QUICK_PHRASE_ENABLED: AtomicBool = AtomicBool::new(true);
 static QUICK_PHRASE_TRIGGER_VK: AtomicU32 = AtomicU32::new(HK_VK_V);
 static CLIPBOARD_MONITOR_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -68,11 +66,9 @@ static QUICK_PHRASE_VISIBLE: AtomicBool = AtomicBool::new(false);
 static TRAY_MENU_VISIBLE: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_NOACTIVATE_TARGET: AtomicIsize = AtomicIsize::new(0);
 
-// 热键打包原子存储：低 16 位 vk_code，高 4 位 Win/Ctrl/Alt/Shift，bit 31 = enabled
 static TODO_HOTKEY_PACKED: AtomicU32 = AtomicU32::new(0);
 static CLIP_HOTKEY_PACKED: AtomicU32 = AtomicU32::new(0);
 
-// 常用短语双连击状态机与防丢抬起兜底标记
 static DOUBLE_V_SM: Mutex<DoubleVStateMachine> = Mutex::new(DoubleVStateMachine::new());
 static PENDING_TRIGGER_KEYUP: AtomicBool = AtomicBool::new(false);
 
@@ -112,7 +108,6 @@ fn reset_double_v_pending() {
     }
 }
 
-/// 更新全局热键与开关状态（零阻塞原子切换，支持偏好设置保存后即时热重载）。
 pub fn update_hook_config(
     todo_hotkey: &str,
     clipboard_hotkey: &str,
@@ -135,7 +130,6 @@ pub fn update_hook_config(
     }
 }
 
-/// 切换偏好设置热键录入捕获模式。
 pub fn set_hotkey_capturing(capturing: bool) {
     IS_CAPTURING_HOTKEY.store(capturing, Ordering::Release);
     if capturing {
@@ -143,7 +137,6 @@ pub fn set_hotkey_capturing(capturing: bool) {
     }
 }
 
-/// 同步剪贴板浮窗显隐及无焦点重命名目标窗口句柄（供钩子实时判断是否拦截方向键）。
 pub fn set_clipboard_popup_state(visible: bool, no_activate_target: Option<HWND>) {
     CLIPBOARD_VISIBLE.store(visible, Ordering::Release);
     CLIPBOARD_NOACTIVATE_TARGET.store(
@@ -152,64 +145,81 @@ pub fn set_clipboard_popup_state(visible: bool, no_activate_target: Option<HWND>
     );
 }
 
-/// 同步常用短语浮窗显隐态（供钩子实时决定 `Esc` 与外部点击转发）。
 pub fn set_quick_phrase_popup_visible(visible: bool) {
     QUICK_PHRASE_VISIBLE.store(visible, Ordering::Release);
 }
 
-/// 同步托盘自绘右键菜单显隐态（供钩子实时决定 `Esc` 与外部点击关闭）。
 pub fn set_tray_menu_visible(visible: bool) {
     TRAY_MENU_VISIBLE.store(visible, Ordering::Release);
 }
 
-/// 全局低级钩子生命周期守卫（`Drop` 时自动卸载全部钩子，携带安装结果供校验与轨迹记录）。
 pub struct GlobalHooksGuard {
     kb_ok: bool,
     mouse_ok: bool,
 }
 
 impl GlobalHooksGuard {
-    /// 安装 `WH_KEYBOARD_LL`（50ms 重试 1 次）与 `WH_MOUSE_LL`（30ms 重试 1 次）；安装前先卸载任何残留旧句柄。
     pub fn install(dispatch_hwnd: HWND) -> Self {
         uninstall_global_hooks();
         DISPATCH_HWND_RAW.store(dispatch_hwnd.0 as isize, Ordering::Release);
         SELF_PID.store(std::process::id(), Ordering::Release);
-
-        let mut kb_ok = false;
-        let mut mouse_ok = false;
-
-        unsafe {
-            let hmod = GetModuleHandleW(None).ok().map(Into::into);
-            let mut kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_kb_proc), hmod, 0).ok();
-            if kb.is_none() {
-                thread::sleep(Duration::from_millis(50));
-                kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_kb_proc), hmod, 0).ok();
-            }
-            if let Some(h) = kb {
-                KB_HOOK_RAW.store(h.0 as isize, Ordering::Release);
-                kb_ok = true;
-            }
-
-            let mut ms = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0).ok();
-            if ms.is_none() {
-                thread::sleep(Duration::from_millis(30));
-                ms = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0).ok();
-            }
-            if let Some(h) = ms {
-                MOUSE_HOOK_RAW.store(h.0 as isize, Ordering::Release);
-                mouse_ok = true;
-            }
-        }
+        let (kb_ok, mouse_ok) = ensure_missing_hooks_installed();
         Self { kb_ok, mouse_ok }
     }
 
-    /// 返回 `(keyboard_hook_ok, mouse_hook_ok)` 安装校验结果。
     pub fn install_status(&self) -> (bool, bool) {
         (self.kb_ok, self.mouse_ok)
     }
 
-    pub fn uninstall(&self) {
+    pub fn retry_missing(&mut self, dispatch_hwnd: HWND) -> (bool, bool) {
+        DISPATCH_HWND_RAW.store(dispatch_hwnd.0 as isize, Ordering::Release);
+        SELF_PID.store(std::process::id(), Ordering::Release);
+        let (kb_ok, mouse_ok) = ensure_missing_hooks_installed();
+        self.kb_ok = kb_ok;
+        self.mouse_ok = mouse_ok;
+        (kb_ok, mouse_ok)
+    }
+
+    pub fn reinstall(&mut self, dispatch_hwnd: HWND) -> (bool, bool) {
         uninstall_global_hooks();
+        self.retry_missing(dispatch_hwnd)
+    }
+}
+
+fn ensure_missing_hooks_installed() -> (bool, bool) {
+    unsafe {
+        let hmod = GetModuleHandleW(None).ok().map(Into::into);
+        let mut kb_ok = KB_HOOK_RAW.load(Ordering::Acquire) != 0;
+        if !kb_ok
+            && let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_kb_proc), hmod, 0)
+        {
+            KB_HOOK_RAW.store(h.0 as isize, Ordering::Release);
+            kb_ok = true;
+        }
+
+        let mut mouse_ok = MOUSE_HOOK_RAW.load(Ordering::Acquire) != 0;
+        if !mouse_ok
+            && let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0)
+        {
+            MOUSE_HOOK_RAW.store(h.0 as isize, Ordering::Release);
+            mouse_ok = true;
+        }
+
+        if FG_EVENT_HOOK_RAW.load(Ordering::Acquire) == 0 {
+            let fg_ev = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(desktop_foreground_win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            if !fg_ev.is_invalid() {
+                FG_EVENT_HOOK_RAW.store(fg_ev.0 as isize, Ordering::Release);
+            }
+        }
+        (kb_ok, mouse_ok)
     }
 }
 
@@ -226,11 +236,44 @@ fn uninstall_global_hooks() {
             let _ = UnhookWindowsHookEx(HHOOK(ms as *mut c_void));
         }
     }
+    let fg_ev = FG_EVENT_HOOK_RAW.swap(0, Ordering::AcqRel);
+    if fg_ev != 0 {
+        unsafe {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(fg_ev as *mut c_void));
+        }
+    }
+}
+
+unsafe extern "system" fn desktop_foreground_win_event_proc(
+    _h_win_event_hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND || hwnd.0.is_null() {
+        return;
+    }
+    if is_desktop_class_window(hwnd) {
+        let dispatch = HWND(DISPATCH_HWND_RAW.load(Ordering::Relaxed) as *mut c_void);
+        if !dispatch.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(dispatch),
+                    WM_APP_DESKTOP_FOREGROUND,
+                    WPARAM(hwnd.0 as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
 }
 
 impl Drop for GlobalHooksGuard {
     fn drop(&mut self) {
-        self.uninstall();
+        uninstall_global_hooks();
     }
 }
 
@@ -252,11 +295,15 @@ fn is_modifier_vk(vk: u32) -> bool {
 }
 
 #[inline]
-fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
+pub fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(i32::from(vk.0)) as u16 & 0x8000) != 0 }
 }
 
-/// 注入 `0xFF` 虚拟按键抑止系统开始菜单 / 菜单栏激活。
+#[inline]
+pub fn is_win_down() -> bool {
+    is_vk_down(VK_LWIN) || is_vk_down(VK_RWIN)
+}
+
 #[inline]
 fn suppress_menu_with_0xff() {
     unsafe {
@@ -265,9 +312,6 @@ fn suppress_menu_with_0xff() {
     }
 }
 
-/// 按需释放物理按下的全部独立左右修饰键，并单次 `SendInput` 注入 4 个 `Ctrl+V` 事件。
-///
-/// 并发互斥统一由入口 [`crate::platform::clipboard_io::try_acquire_paste_flow`] 保障。
 pub fn simulate_ctrl_v() {
     unsafe {
         let release_if_down = |vk: VIRTUAL_KEY, need_suppress: bool| {
@@ -312,8 +356,7 @@ fn make_key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-/// 实时检测前台窗口是否处于中文输入模式（钩子安全 40ms 超时链、首查超时即短路、无过期缓存）。
-pub fn is_chinese_input_mode_fast(fg_hwnd: HWND) -> bool {
+fn is_chinese_input_mode_fast(fg_hwnd: HWND) -> bool {
     if fg_hwnd.0.is_null() {
         return false;
     }
@@ -322,14 +365,13 @@ pub fn is_chinese_input_mode_fast(fg_hwnd: HWND) -> bool {
         if tid == 0 {
             return false;
         }
-        // 步骤 1：5 个中文 HKL 语言码白名单
         let hkl = GetKeyboardLayout(tid);
         let lang_id = (hkl.0 as usize & 0xFFFF) as u16;
         if !matches!(lang_id, 0x0804 | 0x0404 | 0x0C04 | 0x1404 | 0x1004) {
             return false;
         }
 
-        // 步骤 2（低级钩子内强制跳过 TSF） -> 步骤 3：Default IME 窗口 40ms 超时查询
+        // 低级钩子内禁止调 TSF/COM，仅用 40ms 超时消息查 Default IME
         let mut gti = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
@@ -356,7 +398,6 @@ pub fn is_chinese_input_mode_fast(fg_hwnd: HWND) -> bool {
                 IME_QUERY_TIMEOUT_MS,
                 Some(&mut open_status),
             );
-            // 首查超时或关闭态立刻短路，防止卡顿窗口触发双倍超时阻塞钩子
             if ok1.0 == 0 || open_status == 0 {
                 return false;
             }
@@ -376,7 +417,6 @@ pub fn is_chinese_input_mode_fast(fg_hwnd: HWND) -> bool {
             return (conv_mode as u32 & IME_CMODE_NATIVE.0) != 0;
         }
 
-        // 步骤 4：同进程 ImmGetContext 兜底（含 target_hwnd 为空回退 fg_hwnd）
         let mut ctx_hwnd = target_hwnd;
         let mut himc = ImmGetContext(ctx_hwnd);
         if himc.0.is_null() && target_hwnd != fg_hwnd {
@@ -404,7 +444,6 @@ unsafe extern "system" fn low_level_kb_proc(
 ) -> LRESULT {
     if ncode >= 0 && lparam.0 != 0 {
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        // 软件注入键无条件放行，杜绝模拟按键死循环
         if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
             let msg = wparam.0 as u32;
             let vk = kb.vkCode;
@@ -422,13 +461,12 @@ unsafe extern "system" fn low_level_kb_proc(
                     }
                 }
             } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !dispatch.0.is_null() {
-                let win = is_vk_down(VK_LWIN) || is_vk_down(VK_RWIN);
+                let win = is_win_down();
                 let ctrl = is_vk_down(VK_CONTROL);
                 let alt = is_vk_down(VK_MENU);
                 let shift = is_vk_down(VK_SHIFT);
                 let any_mod = win || ctrl || alt || shift;
 
-                // 1. 偏好设置热键录入捕获模式（仅拦截有效可格式化键，放行修饰键、Esc 及 CapsLock 等不支持键）
                 if IS_CAPTURING_HOTKEY.load(Ordering::Acquire) {
                     if !is_modifier_vk(vk)
                         && vk != u32::from(VK_ESCAPE.0)
@@ -454,7 +492,6 @@ unsafe extern "system" fn low_level_kb_proc(
                     return next_kb_hook(ncode, wparam, lparam);
                 }
 
-                // 2. 全局 Esc 优先收起托盘菜单、短语窗与剪贴板窗
                 if vk == u32::from(VK_ESCAPE.0)
                     && !any_mod
                     && (TRAY_MENU_VISIBLE.load(Ordering::Acquire)
@@ -468,7 +505,6 @@ unsafe extern "system" fn low_level_kb_proc(
                     return LRESULT(1);
                 }
 
-                // 3. 无焦点唤出态（Explorer 重命名场景）条件接管 Up / Down / Enter；若已失联则通知复位隐藏
                 let no_act_target = CLIPBOARD_NOACTIVATE_TARGET.load(Ordering::Acquire);
                 if no_act_target != 0
                     && !any_mod
@@ -490,7 +526,6 @@ unsafe extern "system" fn low_level_kb_proc(
                         }
                         return LRESULT(1);
                     }
-                    // 用户已切走窗口或退出重命名：清零目标并通知主线程隐藏/解除无焦点态，同时放行按键
                     CLIPBOARD_NOACTIVATE_TARGET.store(0, Ordering::Release);
                     unsafe {
                         let _ = PostMessageW(
@@ -502,7 +537,6 @@ unsafe extern "system" fn low_level_kb_proc(
                     }
                 }
 
-                // 4. 待办全局热键（无条件常驻）
                 let todo_hk = TODO_HOTKEY_PACKED.load(Ordering::Acquire);
                 if matches_packed(todo_hk, vk, win, ctrl, alt, shift) {
                     reset_double_v_pending();
@@ -515,7 +549,6 @@ unsafe extern "system" fn low_level_kb_proc(
                     return LRESULT(1);
                 }
 
-                // 5. 剪贴板全局热键（受剪贴板监控开关控制）
                 if CLIPBOARD_MONITOR_ENABLED.load(Ordering::Acquire) {
                     let clip_hk = CLIP_HOTKEY_PACKED.load(Ordering::Acquire);
                     if matches_packed(clip_hk, vk, win, ctrl, alt, shift) {
@@ -535,15 +568,25 @@ unsafe extern "system" fn low_level_kb_proc(
                     }
                 }
 
-                // 6. 中文态自定义单字符双连击唤出常用短语（严禁在回调内创建线程）
+                // 桌面原本已有焦点时按 Win+D 不触发前景切换事件，需额外异步通知
+                if win && !ctrl && !alt && !shift && vk == u32::from(VK_D.0) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(dispatch),
+                            WM_APP_WIN_D_DETECTED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+
                 let qp_enabled = QUICK_PHRASE_ENABLED.load(Ordering::Acquire);
                 if qp_enabled {
                     let trigger_vk = QUICK_PHRASE_TRIGGER_VK.load(Ordering::Acquire);
                     if any_mod || vk != trigger_vk {
-                        // 非触发键或带修饰键零系统调用直接清零状态机
                         reset_double_v_pending();
                     } else {
-                        // 先检查抬起态：长按自动重复零成本直接放行，绝不发跨进程 IME 查询
+                        // 先判抬起态以跳过长按重复，避免持锁或频繁触发跨进程 IME 查询
                         let released = if let Ok(mut sm) = DOUBLE_V_SM.try_lock() {
                             if PENDING_TRIGGER_KEYUP.swap(false, Ordering::AcqRel) {
                                 sm.on_key_up(trigger_vk);
@@ -577,7 +620,6 @@ unsafe extern "system" fn low_level_kb_proc(
                             };
 
                             if action == DoubleVAction::TriggerAndConsume {
-                                // 毫秒级异步投递给主调度窗，由主线程派发后台退格 15ms/35ms 与弹窗
                                 unsafe {
                                     let _ = PostMessageW(
                                         Some(dispatch),

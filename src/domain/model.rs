@@ -4,7 +4,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static UUID_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 生成符合 RFC 4122 v4 格式的 16 字节随机标识（纯标准库实现，无外部依赖）。
 fn generate_uuid_v4_bytes() -> [u8; 16] {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -15,14 +14,12 @@ fn generate_uuid_v4_bytes() -> [u8; 16] {
 
     let mut s1 = splitmix64((nanos as u64) ^ (pid.rotate_left(17)) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut s2 = splitmix64(((nanos >> 64) as u64) ^ s1.rotate_left(31) ^ seq.wrapping_add(0xBF58_476D_1CE4_E5B9));
-    // 再次扰动以保证连续调用雪崩效应
     s1 = splitmix64(s1 ^ seq);
     s2 = splitmix64(s2 ^ pid);
 
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&s1.to_le_bytes());
     bytes[8..].copy_from_slice(&s2.to_le_bytes());
-    // 设置 UUID version = 4 与 RFC 4122 variant = 10xx
     bytes[6] = (bytes[6] & 0x0F) | 0x40;
     bytes[8] = (bytes[8] & 0x3F) | 0x80;
     bytes
@@ -35,7 +32,6 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// 生成标准连字符小写 UUID（对应 C# `Guid.NewGuid().ToString("D")`）。
 pub fn new_uuid_v4() -> String {
     let b = generate_uuid_v4_bytes();
     format!(
@@ -44,7 +40,6 @@ pub fn new_uuid_v4() -> String {
     )
 }
 
-/// 生成 32 位无连字符小写 UUID（对应 C# `Guid.NewGuid().ToString("N")`，用于图片缓存文件名）。
 pub fn new_uuid_n() -> String {
     let b = generate_uuid_v4_bytes();
     let mut out = String::with_capacity(32);
@@ -55,20 +50,18 @@ pub fn new_uuid_n() -> String {
     out
 }
 
-/// 获取当前系统本地时区相对 UTC 的秒数偏移（例如 UTC+8 返回 `+28800`）。
 pub fn local_utc_offset_secs() -> i64 {
     #[cfg(windows)]
     {
         use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
         let mut tzi = TIME_ZONE_INFORMATION::default();
         let mode = unsafe { GetTimeZoneInformation(&mut tzi) };
-        // TIME_ZONE_ID_STANDARD = 1, TIME_ZONE_ID_DAYLIGHT = 2
         let extra = match mode {
             1 => tzi.StandardBias,
             2 => tzi.DaylightBias,
             _ => 0,
         };
-        // Windows 规范：UTC = local + (Bias + extra) 分钟
+        // Windows 规定 UTC = Local + Bias，因此本地偏移需取反
         -i64::from(tzi.Bias + extra) * 60
     }
     #[cfg(not(windows))]
@@ -77,13 +70,10 @@ pub fn local_utc_offset_secs() -> i64 {
     }
 }
 
-/// 解析 ISO-8601 时间字符串为 Unix 纳秒时间戳（兼容 C# `DateTime.Now` / `DateTimeOffset.Now`，
-/// 支持带 `+08:00`/`+0800`/`-05:00`/`Z` 偏移或无偏移本地时间字符串，以及任意位数小数秒）。
 pub fn parse_iso8601_epoch_nanos(s: &str) -> Option<i128> {
     parse_iso8601_epoch_nanos_with_default_offset(s, local_utc_offset_secs())
 }
 
-/// 可注入默认本地时区偏移的纯函数解析入口（便于确定性单元测试）。
 pub fn parse_iso8601_epoch_nanos_with_default_offset(
     s: &str,
     default_local_offset_secs: i64,
@@ -119,7 +109,6 @@ pub fn parse_iso8601_epoch_nanos_with_default_offset(
     let days = days_from_civil(year, month, day);
     let base_secs = days * 86_400 + hour * 3600 + min * 60 + sec;
 
-    // 解析可选小数秒部分（最多取前 9 位纳秒，不足右侧补零）
     let rest = &s[19..];
     let (subsec_nanos, tz_part) = if let Some(after_dot) = rest.strip_prefix('.') {
         let digits = after_dot
@@ -162,12 +151,10 @@ pub fn parse_iso8601_epoch_nanos_with_default_offset(
     Some(i128::from(base_secs - offset_secs) * 1_000_000_000 + subsec_nanos)
 }
 
-/// 解析 ISO-8601 时间字符串为 Unix 秒数。
 pub fn parse_iso8601_epoch_secs(s: &str) -> Option<i64> {
     parse_iso8601_epoch_nanos(s).map(|ns| ns.div_euclid(1_000_000_000) as i64)
 }
 
-/// Howard Hinnant 算法：公历日期转 Unix 纪元天数（1970-01-01 = 0）。
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -178,7 +165,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
-/// 从 ISO-8601 字符串格式化为 `yyyy-MM-dd HH:mm:ss`（用于回收站历史展示）。
 pub fn format_yyyy_mm_dd_hh_mm_ss(iso: &str) -> String {
     let s = iso.trim();
     if s.is_ascii() && s.len() >= 19 {
@@ -188,35 +174,17 @@ pub fn format_yyyy_mm_dd_hh_mm_ss(iso: &str) -> String {
     }
 }
 
-/// 从 ISO-8601 字符串格式化为 `MM-dd HH:mm`（用于剪贴板列表展示）。
-pub fn format_mm_dd_hh_mm(iso: &str) -> String {
-    let s = iso.trim();
-    if s.is_ascii() && s.len() >= 16 {
-        format!("{} {}", &s[5..10], &s[11..16])
-    } else {
-        s.to_string()
-    }
-}
-
-/// 格式化对外展示版本号（去掉末尾修订号 `.0`，如 `"3.0.0"` -> `"3.0"`）。
 pub fn format_display_version(semver: &str) -> &str {
     semver.strip_suffix(".0").unwrap_or(semver)
 }
 
-/// 4 档内容字体大小预设：小 (`12`)、标准 (`13`)、大 (`15`)、特大 (`16`)。
 pub const FONT_SIZE_SMALL: i32 = 12;
 pub const FONT_SIZE_STANDARD: i32 = 13;
 pub const FONT_SIZE_LARGE: i32 = 15;
 pub const FONT_SIZE_EXTRA_LARGE: i32 = 16;
 
-/// 全局内容字体大小最小值（DIP）。
-pub const MIN_CONTENT_FONT_SIZE: i32 = FONT_SIZE_SMALL;
-/// 全局内容字体大小最大值（DIP）。
-pub const MAX_CONTENT_FONT_SIZE: i32 = FONT_SIZE_EXTRA_LARGE;
-/// 全局内容字体大小默认值（DIP）。
 pub const DEFAULT_CONTENT_FONT_SIZE: i32 = FONT_SIZE_STANDARD;
 
-/// 将内容字体大小吸附归一化到最接近的 4 档预设值（`12` / `13` / `15` / `16`）。
 pub fn normalize_content_font_size(size: i32) -> i32 {
     match size {
         ..=12 => FONT_SIZE_SMALL,
@@ -226,7 +194,6 @@ pub fn normalize_content_font_size(size: i32) -> i32 {
     }
 }
 
-/// 统一配置文件模型（`Data/settings.jsonl`，兼容 C# `WinKit.Common.AppSettings` 20 个属性及 v3 扩展项）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct AppSettings {
@@ -267,7 +234,6 @@ fn default_content_font_size() -> i32 {
 }
 
 impl AppSettings {
-    /// 将待办主窗静音变更（仅窗口几何与置顶/穿透 6 字段）合并回权威配置，避免覆盖热键或剪贴板设置。
     pub fn merge_todo_window_state(&self, incoming: &AppSettings) -> Self {
         let mut merged = self.clone();
         merged.todo_window_left = incoming.todo_window_left;
@@ -279,7 +245,7 @@ impl AppSettings {
         merged
     }
 
-    /// 合并偏好设置窗管理的配置字段，保留当前权威待办窗口实时位置与尺寸（防止保存覆盖刚刚执行的“重置布局”或拖拽变更）。
+    // 保留当前权威窗口几何，防止偏好保存覆盖刚执行的重置布局或拖拽位置
     pub fn merge_preferences_from(&self, incoming: &AppSettings) -> Self {
         let mut merged = incoming.clone();
         merged.content_font_size = normalize_content_font_size(merged.content_font_size);
@@ -321,7 +287,6 @@ impl Default for AppSettings {
     }
 }
 
-/// 待办条目模型（`Data/todos.jsonl`，兼容 C# `WinKit.Todo.Models.TodoItem` 4 个属性并支持已完成态）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct TodoItem {
@@ -337,7 +302,6 @@ pub struct TodoItem {
     pub is_completed: bool,
 }
 
-/// 待办回收站条目模型（`Data/recycle_bin.jsonl`，对齐 C# `RecycleBinItem` 4 个属性）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct RecycleBinItem {
@@ -357,7 +321,7 @@ impl RecycleBinItem {
     }
 }
 
-/// 剪贴板条目类型枚举（严格序列化为整数 `0 = Text`, `1 = Image`，对齐 C# `System.Text.Json` 默认行为）。
+// 必须序列化为整数 0/1，以兼容既有 clipboard.jsonl 数据格式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum ClipboardItemType {
@@ -385,7 +349,6 @@ impl<'de> Deserialize<'de> for ClipboardItemType {
     }
 }
 
-/// 剪贴板历史条目模型（`Data/clipboard.jsonl`，严格对齐 C# `ClipboardItem` 13 个属性）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ClipboardItem {
@@ -473,11 +436,6 @@ impl ClipboardItem {
         self.r#type == ClipboardItemType::Text
     }
 
-    pub fn formatted_time(&self) -> String {
-        format_mm_dd_hh_mm(&self.created_at)
-    }
-
-    /// 生成列表摘要文本（对齐 C# `ClipboardItem.DisplayText`）。
     pub fn display_text(&self) -> String {
         if self.is_image() {
             let size_str = if self.image_size > 1024 * 1024 {
@@ -499,7 +457,6 @@ impl ClipboardItem {
     }
 }
 
-/// 常用短语条目模型（`Data/phrases.jsonl`，对齐 C# `QuickPhraseItem` 2 个属性）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct QuickPhraseItem {
@@ -517,7 +474,6 @@ impl QuickPhraseItem {
         }
     }
 
-    /// 生成单行截断展示文本（取首行 `Trim()`，若多行且未以 `"..."` 结尾则追加 `"..."`）。
     pub fn display_text(&self) -> String {
         let normalized = self.content.replace("\r\n", "\n");
         let lines: Vec<&str> = normalized.split('\n').collect();
@@ -529,7 +485,6 @@ impl QuickPhraseItem {
         }
     }
 
-    /// 内置默认 3 条常用短语（精确对齐 C# `QuickPhraseManager.ResetToDefaultPhrases`）。
     pub fn default_phrases() -> Vec<Self> {
         vec![
             Self::new("收到，我会尽快处理。"),
@@ -587,7 +542,6 @@ mod tests {
         assert_eq!(item.r#type, ClipboardItemType::Image);
         assert!(item.is_image());
         assert_eq!(item.display_text(), "[图片] 1920×1080 · 1.5 MB");
-        assert_eq!(item.formatted_time(), "11-26 15:30");
 
         let re_json = serde_json::to_string(&item).expect("再序列化失败");
         assert!(re_json.contains("\"Type\":1"));
@@ -609,19 +563,15 @@ mod tests {
         let t2 = parse_iso8601_epoch_secs("2026-11-26T07:30:00Z").unwrap();
         assert_eq!(t1, t2);
 
-        // 支持 5 字节无冒号偏移 +0800
         let t_compact = parse_iso8601_epoch_secs("2026-11-26T15:30:00+0800").unwrap();
         assert_eq!(t_compact, t1);
 
-        // 无偏移本地时间应按指定本地偏移（+08:00 = +28800s）解析，与带 +08:00 等价
         let t_local_ns =
             parse_iso8601_epoch_nanos_with_default_offset("2026-11-26T15:30:00", 8 * 3600).unwrap();
         assert_eq!(t_local_ns.div_euclid(1_000_000_000) as i64, t1);
 
-        // 多字节 UTF-8 脏字符串绝不触发 slice panic
         let dirty = "中文脏时间戳数据超过二十字节测试";
         assert!(parse_iso8601_epoch_nanos(dirty).is_none());
         assert_eq!(format_yyyy_mm_dd_hh_mm_ss(dirty), dirty);
-        assert_eq!(format_mm_dd_hh_mm(dirty), dirty);
     }
 }
