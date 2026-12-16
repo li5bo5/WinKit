@@ -9,6 +9,7 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM}
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetWindowRect, IDC_ARROW, IDC_SIZENWSE, KillTimer,
     LoadCursorW, MA_NOACTIVATE, PostMessageW, SC_MINIMIZE, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE,
@@ -27,15 +28,16 @@ use crate::domain::todo_policy::{
     uncompleted_end_index,
 };
 use crate::domain::window_layout::{
-    LayerState, RectDip, compute_drag_scroll_step, compute_drag_target_index, default_todo_bounds,
-    is_window_bounds_visible,
+    DEFAULT_TODO_H_DIP, DEFAULT_TODO_W_DIP, LayerState, MIN_TODO_H_DIP, MIN_TODO_W_DIP,
+    compute_drag_scroll_step, compute_drag_target_index, default_todo_bounds_px,
+    resolve_saved_todo_bounds_px,
 };
 use crate::platform::theme_sys::ThemePalette;
 use crate::platform::win_layer::{
-    ensure_window_above_desktop, ensure_window_above_desktop_if_covered,
-    enum_monitor_work_areas_dip, force_set_foreground_window, is_cursor_in_header_band,
-    is_window_uncovered, now_epoch_secs, now_iso8601_local, primary_dpi_scale,
-    primary_work_area_dip, record_step, sync_todo_layer_outside_borrow, virtual_screen_dip,
+    ensure_window_above_desktop, ensure_window_above_desktop_if_covered, enum_monitor_metrics_px,
+    force_set_foreground_window, is_cursor_in_header_band, is_window_uncovered, now_epoch_secs,
+    now_iso8601_local, primary_dpi_scale, primary_monitor_metrics_px, record_step,
+    sync_todo_layer_outside_borrow,
 };
 use crate::storage::jsonl::{DebouncedJsonLinesStorage, JsonLinesStorage};
 use crate::ui::backdrop::apply_window_backdrop;
@@ -58,27 +60,30 @@ use crate::ui::windows::todo_history::{
     refresh_todo_history_if_open, show_todo_history_window, update_todo_history_theme,
 };
 use crate::ui::windows::window_shell::{
-    ResizeSession, apply_wm_dpichanged, beep_warning, begin_caption_drag_and_clamp,
+    ResizeSession, apply_wm_dpichanged, beep_warning, begin_caption_drag_and_clamp_moved,
     cursor_client_dip, lparam_point_dip, notify_storage_fault, paint_window, register_window_class,
     release_window_capture, set_window_capture, sync_window_dpi_size, track_mouse_leave,
 };
 
 const TODO_CLASS: PCWSTR = w!("WinKit_TodoMainWindow_v3");
-const MIN_W: f32 = 200.0;
-const MIN_H: f32 = 200.0;
+const MIN_W: f32 = MIN_TODO_W_DIP;
+const MIN_H: f32 = MIN_TODO_H_DIP;
 const BOTTOM_GRIP_H: f32 = 14.0;
 const TODO_DEBOUNCE_MS: u64 = 300;
+const DISPLAY_RECONCILE_DEBOUNCE_MS: u32 = 600;
 
 const TIMER_ANIM: usize = 101;
 const TIMER_PASSTHROUGH: usize = 102;
 const TIMER_ZORDER_DELAY: usize = 103;
 const TIMER_DRAG_SCROLL: usize = 104;
 const TIMER_WIND_RECHECK: usize = 105;
+const TIMER_DISPLAY_RECONCILE: usize = 106;
 
 const WM_APP_ENSURE_ZORDER: u32 = WM_APP + 11;
 
 // 供 WndProc 零 RefCell 借用拦截 Win+D 最小化/隐藏，并区分主动隐藏防复活
 static IS_EXPLICITLY_HIDING: AtomicBool = AtomicBool::new(false);
+static IS_PROGRAMMATIC_MOVING: AtomicBool = AtomicBool::new(false);
 static IS_VISIBLE_ATOM: AtomicBool = AtomicBool::new(false);
 static IS_PINNED_ATOM: AtomicBool = AtomicBool::new(false);
 static PREFERENCES_OPEN_ATOM: AtomicBool = AtomicBool::new(false);
@@ -181,32 +186,29 @@ pub fn init_todo_main_window(
     let layer = LayerState::from_persisted(settings.todo_is_pinned, settings.todo_is_pass_through);
     IS_PINNED_ATOM.store(layer.is_pinned(), Ordering::Relaxed);
 
-    let monitors = enum_monitor_work_areas_dip();
-    let vscreen = virtual_screen_dip(&monitors);
-    let primary = primary_work_area_dip();
-    let saved_bounds = match (
+    let monitors = enum_monitor_metrics_px();
+    let primary = primary_monitor_metrics_px();
+    let p_scale = f64::from(primary.dpi.max(96)) / 96.0;
+    let (init_rect, init_dpi, w_dip, h_dip) = match (
         settings.todo_window_left,
         settings.todo_window_top,
         settings.todo_window_width,
         settings.todo_window_height,
     ) {
         (Some(l), Some(t), Some(w), Some(h)) => {
-            let b = RectDip::new(l, t, w.max(f64::from(MIN_W)), h.max(f64::from(MIN_H)));
-            if is_window_bounds_visible(b, vscreen, &monitors) {
-                b
+            if let Some(resolved) = resolve_saved_todo_bounds_px(l, t, w, h, p_scale, &monitors) {
+                resolved
             } else {
-                default_todo_bounds(primary)
+                let (rc, dpi) =
+                    default_todo_bounds_px(primary, DEFAULT_TODO_W_DIP, DEFAULT_TODO_H_DIP);
+                (rc, dpi, DEFAULT_TODO_W_DIP, DEFAULT_TODO_H_DIP)
             }
         }
-        _ => default_todo_bounds(primary),
+        _ => {
+            let (rc, dpi) = default_todo_bounds_px(primary, DEFAULT_TODO_W_DIP, DEFAULT_TODO_H_DIP);
+            (rc, dpi, DEFAULT_TODO_W_DIP, DEFAULT_TODO_H_DIP)
+        }
     };
-
-    let p_scale = primary_dpi_scale();
-    let init_dpi = (p_scale * 96.0).round().max(96.0) as u32;
-    let x_px = (saved_bounds.left * p_scale).round() as i32;
-    let y_px = (saved_bounds.top * p_scale).round() as i32;
-    let w_px = (saved_bounds.width * p_scale).round() as i32;
-    let h_px = (saved_bounds.height * p_scale).round() as i32;
 
     let hwnd = unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
@@ -215,10 +217,10 @@ pub fn init_todo_main_window(
             TODO_CLASS,
             w!("WinKit 待办"),
             WS_POPUP,
-            x_px,
-            y_px,
-            w_px,
-            h_px,
+            init_rect.left,
+            init_rect.top,
+            init_rect.width(),
+            init_rect.height(),
             None,
             None,
             Some(hinst),
@@ -227,8 +229,6 @@ pub fn init_todo_main_window(
         .expect("创建 TodoMainWindow 失败")
     };
 
-    let w_dip = saved_bounds.width as f32;
-    let h_dip = saved_bounds.height as f32;
     let actual_dpi = sync_window_dpi_size(hwnd, w_dip, h_dip, init_dpi);
     let scale = actual_dpi as f32 / 96.0;
     let phys_w = (w_dip * scale).round().max(1.0) as u32;
@@ -517,101 +517,184 @@ pub fn apply_todo_settings(settings: AppSettings, palette: ThemePalette) {
     }
 }
 
+// 必须在释放 TODO_STATE 借用后调用；期间屏蔽内核同步重入的 WM_DPICHANGED，避免 suggested 矩形顶偏目标坐标
+fn move_todo_window_programmatic(
+    hwnd: HWND,
+    target_x: i32,
+    target_y: i32,
+    w_dip: f32,
+    h_dip: f32,
+    est_dpi: u32,
+) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let est_scale = est_dpi.max(96) as f32 / 96.0;
+    let init_w = (w_dip * est_scale).round().max(1.0) as i32;
+    let init_h = (h_dip * est_scale).round().max(1.0) as i32;
+
+    IS_PROGRAMMATIC_MOVING.store(true, Ordering::Release);
+    let (actual_dpi, final_w, final_h) = unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            target_x,
+            target_y,
+            init_w,
+            init_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let actual = GetDpiForWindow(hwnd).max(96);
+        let actual_scale = actual as f32 / 96.0;
+        let fw = (w_dip * actual_scale).round().max(1.0) as i32;
+        let fh = (h_dip * actual_scale).round().max(1.0) as i32;
+        if fw != init_w || fh != init_h {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                target_x,
+                target_y,
+                fw,
+                fh,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        (actual, fw as u32, fh as u32)
+    };
+    IS_PROGRAMMATIC_MOVING.store(false, Ordering::Release);
+
+    let need_draw = TODO_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(st) = guard.as_mut()
+        {
+            st.dpi = actual_dpi;
+            st.width_dip = w_dip;
+            st.height_dip = h_dip;
+            st.row_heights_dirty = true;
+            clamp_scroll(st);
+            if st.is_visible
+                && let Some(surf) = st.surface.as_mut()
+            {
+                let _ = surf.ensure_sized(&st.gpu, final_w, final_h, actual_dpi, RADIUS_WINDOW);
+            }
+            return st.is_visible;
+        }
+        false
+    });
+    if need_draw {
+        render_todo();
+    }
+}
+
 pub fn reset_todo_to_default_bounds() {
-    let primary = primary_work_area_dip();
-    let def = default_todo_bounds(primary);
-    let p_scale = primary_dpi_scale();
-    let primary_dpi = (p_scale * 96.0).round().max(96.0) as u32;
+    let primary = primary_monitor_metrics_px();
+    let p_scale = f64::from(primary.dpi.max(96)) / 96.0;
+    let (def_rc, def_dpi) =
+        default_todo_bounds_px(primary, DEFAULT_TODO_W_DIP, DEFAULT_TODO_H_DIP);
 
     let info = TODO_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
             return None;
         };
         let st = guard.as_mut()?;
-        st.dpi = primary_dpi;
-        st.width_dip = def.width as f32;
-        st.height_dip = def.height as f32;
-        st.row_heights_dirty = true;
-        st.settings.todo_window_left = Some(def.left);
-        st.settings.todo_window_top = Some(def.top);
-        st.settings.todo_window_width = Some(def.width);
-        st.settings.todo_window_height = Some(def.height);
-        let x = (def.left * p_scale).round() as i32;
-        let y = (def.top * p_scale).round() as i32;
-        let w = (def.width * p_scale).round().max(1.0) as i32;
-        let h = (def.height * p_scale).round().max(1.0) as i32;
-        if let Some(surf) = st.surface.as_mut() {
-            let _ = surf.ensure_sized(&st.gpu, w as u32, h as u32, primary_dpi, RADIUS_WINDOW);
-        }
+        st.settings.todo_window_left = Some(f64::from(def_rc.left) / p_scale);
+        st.settings.todo_window_top = Some(f64::from(def_rc.top) / p_scale);
+        st.settings.todo_window_width = Some(f64::from(DEFAULT_TODO_W_DIP));
+        st.settings.todo_window_height = Some(f64::from(DEFAULT_TODO_H_DIP));
         Some((
             st.hwnd,
-            x,
-            y,
-            w,
-            h,
             Rc::clone(&st.callbacks.on_save_settings_silent),
             st.settings.clone(),
         ))
     });
 
-    if let Some((hwnd, x, y, w, h, save_cb, settings_snap)) = info {
-        save_cb(settings_snap);
+    if let Some((hwnd, save_cb, settings_snap)) = info {
         unsafe {
-            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_RECONCILE);
         }
+        save_cb(settings_snap);
+        move_todo_window_programmatic(
+            hwnd,
+            def_rc.left,
+            def_rc.top,
+            DEFAULT_TODO_W_DIP,
+            DEFAULT_TODO_H_DIP,
+            def_dpi,
+        );
         show_todo_main_outside_borrow(true);
     }
 }
 
-fn ensure_todo_bounds_visible_after_display_change(hwnd: HWND) {
-    let mut rc = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rc).is_err() } {
-        return;
-    }
-    let monitors = enum_monitor_work_areas_dip();
+fn reconcile_todo_bounds_for_current_displays(hwnd: HWND) {
+    let monitors = enum_monitor_metrics_px();
     if monitors.is_empty() {
         return;
     }
-    let vscreen = virtual_screen_dip(&monitors);
-    let p_scale = primary_dpi_scale();
-    let cur_bounds = RectDip::new(
-        f64::from(rc.left) / p_scale,
-        f64::from(rc.top) / p_scale,
-        f64::from((rc.right - rc.left).max(1)) / p_scale,
-        f64::from((rc.bottom - rc.top).max(1)) / p_scale,
-    );
-    if is_window_bounds_visible(cur_bounds, vscreen, &monitors) {
+    let snap = TODO_STATE.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return None;
+        };
+        let st = guard.as_ref()?;
+        if st.resize.is_active() {
+            return None;
+        }
+        Some((
+            st.settings.todo_window_left,
+            st.settings.todo_window_top,
+            st.settings.todo_window_width,
+            st.settings.todo_window_height,
+            st.width_dip,
+            st.height_dip,
+            st.dpi,
+        ))
+    });
+    let Some((saved_l, saved_t, saved_w, saved_h, cur_w_dip, cur_h_dip, cur_dpi)) = snap else {
+        return;
+    };
+
+    let primary = primary_monitor_metrics_px();
+    let p_scale = f64::from(primary.dpi.max(96)) / 96.0;
+    let (target_rc, target_dpi, target_w_dip, target_h_dip) =
+        match (saved_l, saved_t, saved_w, saved_h) {
+            (Some(l), Some(t), Some(w), Some(h)) => {
+                if let Some(resolved) =
+                    resolve_saved_todo_bounds_px(l, t, w, h, p_scale, &monitors)
+                {
+                    resolved
+                } else {
+                    let (rc, dpi) = default_todo_bounds_px(primary, cur_w_dip, cur_h_dip);
+                    (rc, dpi, cur_w_dip, cur_h_dip)
+                }
+            }
+            _ => {
+                let (rc, dpi) = default_todo_bounds_px(primary, cur_w_dip, cur_h_dip);
+                (rc, dpi, cur_w_dip, cur_h_dip)
+            }
+        };
+
+    let mut cur_rc = RECT::default();
+    let need_move = if unsafe { GetWindowRect(hwnd, &mut cur_rc).is_ok() } {
+        cur_rc.left != target_rc.left
+            || cur_rc.top != target_rc.top
+            || (cur_rc.right - cur_rc.left) != target_rc.width()
+            || (cur_rc.bottom - cur_rc.top) != target_rc.height()
+            || cur_dpi != target_dpi
+    } else {
+        true
+    };
+    if !need_move {
         return;
     }
-    let primary = primary_work_area_dip();
-    let def = default_todo_bounds(primary);
-    let primary_dpi = (p_scale * 96.0).round().max(96.0) as u32;
-    let x = (def.left * p_scale).round() as i32;
-    let y = (def.top * p_scale).round() as i32;
-    let w = (def.width * p_scale).round().max(1.0) as i32;
-    let h = (def.height * p_scale).round().max(1.0) as i32;
-    let need_draw = TODO_STATE.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut()
-            && let Some(st) = guard.as_mut()
-        {
-            st.dpi = primary_dpi;
-            st.width_dip = def.width as f32;
-            st.height_dip = def.height as f32;
-            st.row_heights_dirty = true;
-            if let Some(surf) = st.surface.as_mut() {
-                let _ = surf.ensure_sized(&st.gpu, w as u32, h as u32, primary_dpi, RADIUS_WINDOW);
-            }
-            return st.is_visible;
-        }
-        false
-    });
-    unsafe {
-        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-    if need_draw {
-        render_todo();
-    }
-    record_step("Todo", "显示器拓扑变化后窗口越界，已自动拉回主屏可见区");
+
+    move_todo_window_programmatic(
+        hwnd,
+        target_rc.left,
+        target_rc.top,
+        target_w_dip,
+        target_h_dip,
+        target_dpi,
+    );
+    record_step("Todo", "显示器拓扑变化后已按权威坐标校准待办窗口位置与缩放");
 }
 
 pub fn open_todo_history() {
@@ -725,7 +808,7 @@ fn todo_bullet_btn_rect(ry: f32, rh: f32) -> RectF {
     RectF::new((cx - 11.0).max(2.0), cy - 11.0, 22.0, 22.0)
 }
 
-fn persist_layer_and_bounds_silent() {
+fn persist_bounds_and_layer_silent() {
     let snapshot = TODO_STATE.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
             return None;
@@ -739,6 +822,21 @@ fn persist_layer_and_bounds_silent() {
             st.settings.todo_window_width = Some(f64::from(st.width_dip));
             st.settings.todo_window_height = Some(f64::from(st.height_dip));
         }
+        st.settings.todo_is_pinned = st.layer.is_pinned();
+        st.settings.todo_is_pass_through = st.layer.is_pass_through();
+        Some((Rc::clone(&st.callbacks.on_save_settings_silent), st.settings.clone()))
+    });
+    if let Some((cb, settings)) = snapshot {
+        cb(settings);
+    }
+}
+
+fn persist_layer_only_silent() {
+    let snapshot = TODO_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
         st.settings.todo_is_pinned = st.layer.is_pinned();
         st.settings.todo_is_pass_through = st.layer.is_pass_through();
         Some((Rc::clone(&st.callbacks.on_save_settings_silent), st.settings.clone()))
@@ -1562,11 +1660,25 @@ unsafe extern "system" fn todo_wnd_proc(
         }
         WM_PAINT => paint_window(hwnd, render_todo),
         WM_DISPLAYCHANGE => {
-            ensure_todo_bounds_visible_after_display_change(hwnd);
+            unsafe {
+                let _ = SetTimer(
+                    Some(hwnd),
+                    TIMER_DISPLAY_RECONCILE,
+                    DISPLAY_RECONCILE_DEBOUNCE_MS,
+                    None,
+                );
+            }
             LRESULT(0)
         }
         WM_TIMER => {
             let tid = wparam.0;
+            if tid == TIMER_DISPLAY_RECONCILE {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_RECONCILE);
+                }
+                reconcile_todo_bounds_for_current_displays(hwnd);
+                return LRESULT(0);
+            }
             if tid == TIMER_ZORDER_DELAY || tid == TIMER_WIND_RECHECK {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), tid);
@@ -1922,8 +2034,12 @@ unsafe extern "system" fn todo_wnd_proc(
                 }
                 DownAction::StartResize | DownAction::StartItemDrag => set_window_capture(hwnd),
                 DownAction::DragWindow => {
-                    begin_caption_drag_and_clamp(hwnd);
-                    persist_layer_and_bounds_silent();
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_RECONCILE);
+                    }
+                    if begin_caption_drag_and_clamp_moved(hwnd) {
+                        persist_bounds_and_layer_silent();
+                    }
                 }
                 DownAction::None => {}
             }
@@ -2101,7 +2217,7 @@ unsafe extern "system" fn todo_wnd_proc(
             }
             release_window_capture();
             if was_resizing {
-                persist_layer_and_bounds_silent();
+                persist_bounds_and_layer_silent();
             }
             if drag_blocked_by_fault {
                 beep_warning();
@@ -2120,7 +2236,7 @@ unsafe extern "system" fn todo_wnd_proc(
                             let _ = KillTimer(Some(hwnd), TIMER_PASSTHROUGH);
                         }
                     }
-                    persist_layer_and_bounds_silent();
+                    persist_layer_only_silent();
                     render_todo();
                 }
                 UpAction::TogglePass(layer, lifted) => {
@@ -2132,7 +2248,7 @@ unsafe extern "system" fn todo_wnd_proc(
                             let _ = KillTimer(Some(hwnd), TIMER_PASSTHROUGH);
                         }
                     }
-                    persist_layer_and_bounds_silent();
+                    persist_layer_only_silent();
                     render_todo();
                 }
                 UpAction::Hide => hide_todo_main_outside_borrow(),
@@ -2148,12 +2264,12 @@ unsafe extern "system" fn todo_wnd_proc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            let need_redraw = TODO_STATE.with(|cell| {
+            let (was_resizing, need_redraw) = TODO_STATE.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return false;
+                    return (false, false);
                 };
                 let Some(st) = guard.as_mut() else {
-                    return false;
+                    return (false, false);
                 };
                 let was_r = st.resize.finish();
                 if was_r {
@@ -2161,10 +2277,13 @@ unsafe extern "system" fn todo_wnd_proc(
                 }
                 let was_d = st.drag.take().is_some_and(|d| d.drag_active);
                 let was_p = st.pressed.take().is_some();
-                was_r || was_d || was_p
+                (was_r, was_r || was_d || was_p)
             });
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_DRAG_SCROLL);
+            }
+            if was_resizing {
+                persist_bounds_and_layer_silent();
             }
             if need_redraw {
                 render_todo();
@@ -2172,6 +2291,9 @@ unsafe extern "system" fn todo_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            if IS_PROGRAMMATIC_MOVING.load(Ordering::Acquire) {
+                return LRESULT(0);
+            }
             let cur_size = TODO_STATE.with(|cell| {
                 cell.try_borrow()
                     .ok()
@@ -2196,6 +2318,9 @@ unsafe extern "system" fn todo_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_RECONCILE);
+            }
             TODO_HWND_RAW.store(0, Ordering::Relaxed);
             IS_VISIBLE_ATOM.store(false, Ordering::Release);
             TODO_STATE.with(|cell| {

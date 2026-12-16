@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, w};
 
-use crate::domain::window_layout::{LayerState, RectDip, RectPx};
+use crate::domain::window_layout::{LayerState, MonitorMetricsPx, RectPx};
 
 pub fn encode_wide_nul(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
@@ -47,9 +47,9 @@ pub fn record_step(module: &str, action: &str) {
     }
 }
 
-// 虚拟桌面 DIP 坐标统一按主屏缩放比换算，避免异构多屏原点错位与重启漂移
+// 虚拟桌面 DIP 坐标按当前实时主屏 Effective DPI 换算，避免主屏切换或缩放调整后坐标漂移
 pub fn primary_dpi_scale() -> f64 {
-    (unsafe { GetDpiForSystem().max(96) } as f64) / 96.0
+    f64::from(primary_monitor_metrics_px().dpi.max(96)) / 96.0
 }
 
 pub fn now_iso8601_local() -> String {
@@ -352,81 +352,37 @@ pub fn is_cursor_in_header_band(hwnd: HWND, header_h_dip: f32, scale: f32) -> bo
     }
 }
 
-pub fn enum_monitor_work_areas_px() -> Vec<RectPx> {
+pub fn enum_monitor_metrics_px() -> Vec<MonitorMetricsPx> {
     unsafe extern "system" fn cb(
         hmon: HMONITOR,
         _hdc: HDC,
         _rc: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
-        let list = unsafe { &mut *(lparam.0 as *mut Vec<RectPx>) };
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
-            let r = mi.rcWork;
-            list.push(RectPx::new(r.left, r.top, r.right, r.bottom));
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<MonitorMetricsPx>) };
+        if let Some(metrics) = unsafe { try_monitor_metrics_px(hmon) } {
+            list.push(metrics);
         }
         BOOL(1)
     }
 
-    let mut out: Vec<RectPx> = Vec::new();
+    let mut out: Vec<MonitorMetricsPx> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
             None,
             Some(cb),
-            LPARAM((&mut out as *mut Vec<RectPx>) as isize),
+            LPARAM((&mut out as *mut Vec<MonitorMetricsPx>) as isize),
         );
     }
     out
 }
 
-pub fn enum_monitor_work_areas_dip() -> Vec<RectDip> {
-    let s = primary_dpi_scale();
-    enum_monitor_work_areas_px()
-        .into_iter()
-        .map(|r| {
-            RectDip::new(
-                r.left as f64 / s,
-                r.top as f64 / s,
-                r.width() as f64 / s,
-                r.height() as f64 / s,
-            )
-        })
-        .collect()
-}
-
-pub fn primary_work_area_dip() -> RectDip {
+pub fn primary_monitor_metrics_px() -> MonitorMetricsPx {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let (r, _) = monitor_info_px_and_scale(hmon);
-        let s = primary_dpi_scale();
-        RectDip::new(
-            r.left as f64 / s,
-            r.top as f64 / s,
-            r.width() as f64 / s,
-            r.height() as f64 / s,
-        )
+        monitor_metrics_px(hmon)
     }
-}
-
-pub fn virtual_screen_dip(monitors: &[RectDip]) -> RectDip {
-    if monitors.is_empty() {
-        return primary_work_area_dip();
-    }
-    let mut left = f64::INFINITY;
-    let mut top = f64::INFINITY;
-    let mut right = f64::NEG_INFINITY;
-    let mut bottom = f64::NEG_INFINITY;
-    for m in monitors {
-        left = left.min(m.left);
-        top = top.min(m.top);
-        right = right.max(m.right());
-        bottom = bottom.max(m.bottom());
-    }
-    RectDip::new(left, top, (right - left).max(1.0), (bottom - top).max(1.0))
 }
 
 pub fn monitor_work_area_for_point_px(pt: POINT) -> (RectPx, f32) {
@@ -443,22 +399,49 @@ pub fn monitor_work_area_for_hwnd_px(hwnd: HWND) -> (RectPx, f32) {
     }
 }
 
-unsafe fn monitor_info_px_and_scale(hmon: HMONITOR) -> (RectPx, f32) {
+unsafe fn try_monitor_metrics_px(hmon: HMONITOR) -> Option<MonitorMetricsPx> {
     unsafe {
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let _ = GetMonitorInfoW(hmon, &mut mi);
-        let mut dx = 96u32;
-        let mut dy = 96u32;
-        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let r = mi.rcWork;
-        (
-            RectPx::new(r.left, r.top, r.right, r.bottom),
-            (dx.max(96) as f32) / 96.0,
-        )
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return None;
+        }
+        let mut dx = 0u32;
+        let mut dy = 0u32;
+        let dpi = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx >= 96
+        {
+            dx
+        } else {
+            GetDpiForSystem().max(96)
+        };
+        let m = mi.rcMonitor;
+        let w = mi.rcWork;
+        Some(MonitorMetricsPx::new(
+            RectPx::new(m.left, m.top, m.right, m.bottom),
+            RectPx::new(w.left, w.top, w.right, w.bottom),
+            dpi,
+        ))
     }
+}
+
+unsafe fn monitor_metrics_px(hmon: HMONITOR) -> MonitorMetricsPx {
+    unsafe {
+        try_monitor_metrics_px(hmon).unwrap_or_else(|| {
+            let dpi = GetDpiForSystem().max(96);
+            MonitorMetricsPx::new(
+                RectPx::new(0, 0, 1920, 1080),
+                RectPx::new(0, 0, 1920, 1040),
+                dpi,
+            )
+        })
+    }
+}
+
+unsafe fn monitor_info_px_and_scale(hmon: HMONITOR) -> (RectPx, f32) {
+    let m = unsafe { monitor_metrics_px(hmon) };
+    (m.work, m.scale())
 }
 
 pub fn is_explorer_renaming(fg_hwnd: HWND) -> bool {

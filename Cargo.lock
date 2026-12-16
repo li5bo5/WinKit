@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "winkit"
-version = "3.2.2"
+version = "3.3.0"
 dependencies = [
  "serde",
  "serde_json",

@@ -18,9 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::domain::window_layout::{RectPx, clamp_drag_bounds};
+use crate::domain::window_layout::{RectPx, snap_window_to_screen_edges};
 use crate::platform::win_layer::{
-    encode_str_wide_nul, enum_monitor_work_areas_px, monitor_work_area_for_hwnd_px,
+    encode_str_wide_nul, enum_monitor_metrics_px, monitor_work_area_for_hwnd_px,
     monitor_work_area_for_point_px,
 };
 
@@ -109,23 +109,21 @@ pub fn center_rect_on_primary_px(width_dip: f32, height_dip: f32) -> (i32, i32, 
     (x, y, pw, ph, dpi)
 }
 
-fn clamp_window_to_monitors(hwnd: HWND) {
+fn snap_window_to_monitors(hwnd: HWND) {
     if hwnd.0.is_null() {
         return;
     }
     unsafe {
         let mut rect = RECT::default();
-        let mut cursor = POINT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() || GetCursorPos(&mut cursor).is_err() {
+        if GetWindowRect(hwnd, &mut rect).is_err() {
             return;
         }
-        let monitors = enum_monitor_work_areas_px();
+        let monitors = enum_monitor_metrics_px();
         if monitors.is_empty() {
             return;
         }
-        let (cur_area, _) = monitor_work_area_for_point_px(cursor);
         let win_rect = RectPx::new(rect.left, rect.top, rect.right, rect.bottom);
-        let (nx, ny) = clamp_drag_bounds(win_rect, cur_area, &monitors);
+        let (nx, ny) = snap_window_to_screen_edges(win_rect, &monitors);
         if nx != rect.left || ny != rect.top {
             let _ = SetWindowPos(
                 hwnd,
@@ -140,8 +138,10 @@ fn clamp_window_to_monitors(hwnd: HWND) {
     }
 }
 
-// 内含同步消息循环，必须在释放所有 RefCell 借用后调用
-pub fn begin_caption_drag_and_clamp(hwnd: HWND) {
+// 内含同步消息循环，必须在释放所有 RefCell 借用后调用；仅在窗口发生实际位移时执行边缘吸附
+pub fn begin_caption_drag_and_clamp_moved(hwnd: HWND) -> bool {
+    let mut before = RECT::default();
+    let had_before = unsafe { GetWindowRect(hwnd, &mut before).is_ok() };
     unsafe {
         let _ = ReleaseCapture();
         let _ = SendMessageW(
@@ -151,7 +151,23 @@ pub fn begin_caption_drag_and_clamp(hwnd: HWND) {
             Some(LPARAM(0)),
         );
     }
-    clamp_window_to_monitors(hwnd);
+    let mut after = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut after).is_err() } {
+        return false;
+    }
+    if had_before && before.left == after.left && before.top == after.top {
+        return false;
+    }
+    snap_window_to_monitors(hwnd);
+    !had_before
+        || unsafe {
+            GetWindowRect(hwnd, &mut after).is_ok()
+                && (before.left != after.left || before.top != after.top)
+        }
+}
+
+pub fn begin_caption_drag_and_clamp(hwnd: HWND) {
+    let _ = begin_caption_drag_and_clamp_moved(hwnd);
 }
 
 pub fn is_screen_point_outside_window(hwnd: HWND, screen_x: i32, screen_y: i32) -> bool {
@@ -259,6 +275,10 @@ impl ResizeSession {
         let pw = (nw * scale).round().max(1.0) as i32;
         let ph = (nh * scale).round().max(1.0) as i32;
         Some((nw, nh, pw, ph))
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
     }
 
     pub fn finish(&mut self) -> bool {

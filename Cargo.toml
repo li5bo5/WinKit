@@ -1,6 +1,6 @@
 [package]
 name = "winkit"
-version = "3.2.2"
+version = "3.3.0"
 edition = "2024"
 description = "Windows 轻量桌面效率工具套件（待办清单 / 剪贴板历史 / 常用短语）"
 
